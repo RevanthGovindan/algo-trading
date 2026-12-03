@@ -105,9 +105,11 @@ docker compose logs -f algo
 docker compose run --rm algo status              # halts, positions, P&L
 ```
 
-**Auto-deploy:** after the build, the `deploy` job SSHes to the server. There, the deploy key is restricted in
-`~/.ssh/authorized_keys` to a single forced command:
-`docker compose pull algo` → `run --rm algo validate` → `up -d algo` → check that it's running. Deploys are
+**Auto-deploy:** after the build, the `deploy` job SSHes to the server and sends `docker-compose.yml` on stdin
+(so the server's compose file always matches the repo). There, the deploy key is restricted in
+`~/.ssh/authorized_keys` to a single forced command: check and install the compose file
+(previous copy kept as `docker-compose.prev.yml`) → `pull algo` → `run --rm algo validate` → `up -d` →
+check that it's running. Deploys are
 skipped Mon–Fri 09:00–15:40 IST (no mid-session restarts) unless the workflow is run manually with
 `force_deploy`; a 15:45 IST weekday run deploys anything pushed during the session.
 GitHub secrets: `DEPLOY_HOST`, `DEPLOY_SSH_KEY`, `DEPLOY_KNOWN_HOSTS`.

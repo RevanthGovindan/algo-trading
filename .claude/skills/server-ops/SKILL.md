@@ -25,10 +25,15 @@ description: Procedures for running algo-options on the AWS server (ssh alias `a
 ## Auto-deploy
 - The `deploy` job in `build.yml` runs after the build, or alone at 15:45 IST on weekdays. It skips Mon–Fri 09:00–15:40 IST unless `force_deploy` is set.
 - It SSHes as `ec2-user` with `~/workspace/aws-keys/algo-trading-github-deploy` (GitHub secret `DEPLOY_SSH_KEY`).
+- The job streams `docker-compose.yml` from the repo on stdin, so **the server's compose file is managed by CI**. Don't hand-edit it on the server; it's overwritten on the next deploy, with the previous copy kept as `docker-compose.prev.yml`.
 - On the server, `~/.ssh/authorized_keys` restricts that key to:
   ```
-  command="cd ~/algo-options && docker compose pull -q algo && docker compose run --rm algo validate && docker compose up -d algo && sleep 20 && docker compose ps --status running --quiet algo | grep -q . && echo deployed",restrict ssh-ed25519 AAAA… algo-trading-github-deploy
+  command="cd ~/algo-options && cat > docker-compose.next.yml && docker compose -f docker-compose.next.yml config --quiet && { cp docker-compose.yml docker-compose.prev.yml 2>/dev/null || true; } && mv docker-compose.next.yml docker-compose.yml && docker compose pull -q algo && docker compose run --rm algo validate && docker compose --profile engine up -d && sleep 20 && docker compose ps --status running --quiet algo | grep -q . && echo deployed",restrict ssh-ed25519 AAAA… algo-trading-github-deploy
   ```
+- **What each step guarantees:**
+  - An invalid compose file stops the deploy before anything changes.
+  - A failed `validate` stops the deploy before the engine is replaced.
+  - `--profile engine up -d` recreates only the services whose image or config changed, so Postgres restarts only if its own section changed.
 - Changing the deploy steps means changing that line on the server (needs OK). Keep the line free of inner double quotes.
 - **A validate failure leaves the old container running,** but `:latest` now points to the bad image locally, so pin `ALGO_TAG=<last good sha>` in `.env` until it's fixed.
 

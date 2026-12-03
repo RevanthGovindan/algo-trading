@@ -2,9 +2,11 @@ name: build-and-deploy
 
 # 1. build:  tests, builds the engine image, pushes it to GHCR as
 #            ghcr.io/<owner>/<repo>:<commit-sha> and :latest
-# 2. deploy: SSHes to the server, where the deploy key is locked (forced
-#            command in authorized_keys) to: pull the new image, validate it,
-#            recreate the engine, confirm it is running.
+# 2. deploy: SSHes to the server and streams docker-compose.yml on stdin. The
+#            deploy key is locked (forced command in authorized_keys) to:
+#            check the compose file, install it (previous kept as
+#            docker-compose.prev.yml), pull the new image, validate it,
+#            `up -d`, confirm the engine is running.
 #
 # Deploys never restart the engine during market hours (Mon-Fri 09:00-15:40
 # IST) unless run manually with force_deploy. A weekday 15:45 IST run picks up
@@ -78,6 +80,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: docker-compose.yml
+          sparse-checkout-cone-mode: false
+
       - name: Market-hours guard
         id: guard
         run: |
@@ -87,7 +94,7 @@ jobs:
             echo "::warning::Market hours ($hm IST): image pushed but not deployed. It deploys at 15:45 IST, or re-run with force_deploy."
           fi
 
-      - name: Pull and restart on server
+      - name: Ship compose file, pull and restart on server
         if: steps.guard.outputs.skip != 'true'
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
@@ -97,6 +104,7 @@ jobs:
           install -m 700 -d ~/.ssh
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          # The server ignores what we send and runs its forced command.
+          # The server ignores the command name and runs its forced command,
+          # which reads the compose file from stdin.
           ssh -i ~/.ssh/deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
-            "ec2-user@$DEPLOY_HOST" deploy
+            "ec2-user@$DEPLOY_HOST" deploy < docker-compose.yml
