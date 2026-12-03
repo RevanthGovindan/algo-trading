@@ -1,0 +1,175 @@
+package engine
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+
+	"github.com/revanthg/algo-options/internal/calendar"
+	"github.com/revanthg/algo-options/internal/confidence"
+	"github.com/revanthg/algo-options/internal/costs"
+	"github.com/revanthg/algo-options/internal/notify"
+	"github.com/revanthg/algo-options/internal/strategy"
+)
+
+var setupName = map[strategy.Setup]string{
+	strategy.BullPut:    "Bull Put Spread",
+	strategy.BearCall:   "Bear Call Spread",
+	strategy.IronCondor: "Iron Condor",
+}
+
+func rs(x float64) string {
+	sign := ""
+	if x < 0 {
+		sign, x = "-", -x
+	}
+	return sign + "₹" + commas(math.Round(x))
+}
+
+func srs(x float64) string {
+	if x >= 0 {
+		return "+" + rs(x)
+	}
+	return rs(x)
+}
+
+func commas(x float64) string {
+	s := fmt.Sprintf("%.0f", x)
+	if len(s) <= 3 {
+		return s
+	}
+	// Indian grouping: last 3, then 2s.
+	head, tail := s[:len(s)-3], s[len(s)-3:]
+	var parts []string
+	for len(head) > 2 {
+		parts = append([]string{head[len(head)-2:]}, parts...)
+		head = head[:len(head)-2]
+	}
+	if head != "" {
+		parts = append([]string{head}, parts...)
+	}
+	return strings.Join(parts, ",") + "," + tail
+}
+
+func legLine(l strategy.Leg, price float64) string {
+	return fmt.Sprintf("%s %s %.0f %s @ %.2f  (δ %+.2f, IV %.1f%%)",
+		l.Side, l.Opt.Symbol, l.Opt.Strike, l.Opt.Type, price, l.Delta, l.IV*100)
+}
+
+func formatSignal(s signalView) string {
+	c, p := s.C, s.P
+	var b strings.Builder
+	fmt.Fprintf(&b, "🟢 <b>PAPER SIGNAL #%d — %s %s</b>\n", s.TradeID, s.Underlying, setupName[c.Setup])
+	fmt.Fprintf(&b, "Expiry <b>%s</b> (DTE %d) • Spot %.1f • VIX %.2f\n\n", c.Expiry.In(calendar.IST).Format("02 Jan 2006"), c.DTE, s.Spot, s.VIX)
+	// order of execution: hedges first
+	for _, side := range []costs.Side{costs.Buy, costs.Sell} {
+		for _, l := range p.Pos.Legs {
+			if l.Side == side {
+				b.WriteString("<code>" + notify.Esc(legLine(l, l.Fill)) + "</code>\n")
+			}
+		}
+	}
+	fmt.Fprintf(&b, "\n<b>Entry</b>: net credit %.2f (paper fill) • top-of-book %.2f • mid %.2f\n", p.Pos.EntryCredit, c.Credit, p.MidCredit)
+	fmt.Fprintf(&b, "Entry range: credit ≥ %.2f\n", s.EntryMin)
+	fmt.Fprintf(&b, "Size: %d lot × %d = %d qty • width %.0f\n\n", p.Lots, p.LotSize, p.Qty(), p.Width)
+
+	fmt.Fprintf(&b, "<b>Stop-loss</b>: cost to close ≥ %.2f", s.StopCost)
+	if !math.IsNaN(s.PutStop) {
+		fmt.Fprintf(&b, " • or %s 5m close ≤ %.0f", s.Underlying, s.PutStop)
+	}
+	if !math.IsNaN(s.CallStop) {
+		fmt.Fprintf(&b, " • or %s 5m close ≥ %.0f", s.Underlying, s.CallStop)
+	}
+	fmt.Fprintf(&b, " • or setup invalidation\n")
+	fmt.Fprintf(&b, "<b>Target</b>: cost to close ≤ %.2f (%.0f%% of credit) • time exit %s\n\n",
+		s.TargetCost, (1-s.TargetCost/p.Pos.EntryCredit)*100, s.SquareOff)
+
+	fmt.Fprintf(&b, "<b>Max risk</b> (structural, hedge-capped): %s\n", rs(p.MaxLoss))
+	fmt.Fprintf(&b, "Loss at stop (before costs, can slip): ~%s\n", rs(s.StopLoss))
+	fmt.Fprintf(&b, "<b>Expected reward</b> at target: %s gross / %s net\n", rs(s.TargetGross), rs(s.TargetNet))
+	fmt.Fprintf(&b, "Est. round-trip costs: %s\n", rs(s.RoundTrip))
+	fmt.Fprintf(&b, "Greeks (per unit): Δ %+.3f • Θ %+.2f/day • Γ %+.5f • Vega %+.2f\n\n", c.NetDelta, c.NetTheta, c.NetGamma, c.NetVega)
+
+	fmt.Fprintf(&b, "<b>Confidence: %s</b>\n%s\n", s.Conf.Category, notify.Esc(s.Conf.Basis))
+	if s.Conf.Category == confidence.Unvalidated {
+		b.WriteString("<i>Not a probability of profit. Paper-traded to collect evidence.</i>\n")
+	}
+	fmt.Fprintf(&b, "\n<b>Why</b>:\n• %s\n", notify.Esc(passedNames(s.Regime)))
+	fmt.Fprintf(&b, "\nSignal valid until %s IST\n", s.ValidUntil.In(calendar.IST).Format("15:04"))
+	b.WriteString("⚠️ <i>Paper trade only — no order was placed.</i>")
+	return b.String()
+}
+
+var exitEmoji = map[strategy.ExitReason]string{
+	strategy.ExitTarget: "✅", strategy.ExitTime: "⏱", strategy.ExitStopValue: "🔴", strategy.ExitStopSpot: "🔴",
+	strategy.ExitInvalidation: "🟠", strategy.ExitEmergency: "🚨",
+}
+
+func formatExit(v exitView) string {
+	p := v.P
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s <b>PAPER EXIT #%d — %s %s</b>\n", exitEmoji[v.Reason], p.TradeID, v.Underlying, setupName[p.Pos.Setup])
+	fmt.Fprintf(&b, "Reason: <b>%s</b> — %s\n\n", v.Reason, notify.Esc(v.Detail))
+	for _, l := range v.Legs {
+		exitSide := "BUY"
+		if l.Side == costs.Buy {
+			exitSide = "SELL"
+		}
+		fmt.Fprintf(&b, "<code>%s %s @ %.2f (entry %.2f)</code>\n", exitSide, notify.Esc(l.Opt.Symbol), l.Exit, l.Fill)
+	}
+	fmt.Fprintf(&b, "\nCredit %.2f → debit %.2f (mid %.2f) • qty %d • held %s\n",
+		p.Pos.EntryCredit, v.Debit, v.MidDebit, p.Qty(), v.Now.Sub(p.Pos.OpenedAt).Round(60e9))
+	fmt.Fprintf(&b, "Gross %s • Costs %s • <b>Net %s</b>\n", srs(v.Gross), rs(v.Costs), srs(v.Net))
+	fmt.Fprintf(&b, "Net vs max risk: %.0f%%\n\n", v.Net/p.MaxLoss*100)
+	fmt.Fprintf(&b, "Day %s • Week %s • Month %s\n", srs(v.DayPnL), srs(v.WeekPnL), srs(v.MonthPnL))
+	fmt.Fprintf(&b, "Paper equity %s • Drawdown %s\n", rs(v.Equity), rs(v.Drawdown))
+	b.WriteString("<i>Paper trade only.</i>")
+	return b.String()
+}
+
+func formatReport(r reportView) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "📊 <b>Daily report — %s</b>\n", r.Date.In(calendar.IST).Format("Mon 02 Jan 2006"))
+	fmt.Fprintf(&b, "Expiry traded: %s (DTE %d)\n\n", r.Expiry.In(calendar.IST).Format("02 Jan"), r.DTE)
+	if len(r.Trades) == 0 {
+		b.WriteString("Trades: <b>none</b> (NO TRADE day)\n")
+	}
+	for _, t := range r.Trades {
+		res := "open?!"
+		if t.NetPnL != nil {
+			res = srs(*t.NetPnL) + " (" + deref(t.Reason) + ")"
+		}
+		fmt.Fprintf(&b, "#%d %s %s → %s\n", t.ID, t.Setup, t.OpenedAt.In(calendar.IST).Format("15:04"), res)
+	}
+	fmt.Fprintf(&b, "\nDay %s • Week %s • Month %s\n", srs(r.DayPnL), srs(r.WeekPnL), srs(r.MonthPnL))
+	fmt.Fprintf(&b, "Paper equity %s (start %s) • Drawdown %s\n\n", rs(r.Equity), rs(r.Capital), rs(r.Drawdown))
+	fmt.Fprintf(&b, "Evaluations: %d • Signals: %d\n", r.Stats.Evaluations, r.Stats.Signals)
+	if len(r.Stats.Rejections) > 0 {
+		b.WriteString("Top NO-TRADE reasons:\n")
+		type kv struct {
+			k string
+			v int
+		}
+		var kvs []kv
+		for k, v := range r.Stats.Rejections {
+			kvs = append(kvs, kv{k, v})
+		}
+		sort.Slice(kvs, func(i, j int) bool { return kvs[i].v > kvs[j].v })
+		for _, x := range kvs {
+			fmt.Fprintf(&b, "• %s × %d\n", notify.Esc(x.k), x.v)
+		}
+	}
+	fmt.Fprintf(&b, "Data incidents: %d\n", r.Incidents)
+	if r.Halt != nil && r.Halt.Active(r.Date) {
+		fmt.Fprintf(&b, "🛑 Halt active (%s): %s\n", r.Halt.Scope, notify.Esc(r.Halt.Reason))
+	}
+	return b.String()
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}

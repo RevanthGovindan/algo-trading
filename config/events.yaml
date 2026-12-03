@@ -1,0 +1,9 @@
+# High-impact event days: the engine takes NO new trades on these dates.
+# Keep this current. Add RBI MPC decision days, Union Budget, general/state
+# election result days, India CPI/GDP release days, and the IST trading day
+# after a US FOMC decision. Dates are IST, YYYY-MM-DD.
+events:
+  # - date: 2027-02-01
+  #   name: Union Budget
+  # - date: 2027-02-05
+  #   name: RBI MPC decision

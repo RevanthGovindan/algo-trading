@@ -1,0 +1,4 @@
+{
+  "_readme": "NSE F&O trading holidays (YYYY-MM-DD). Paste the full list from NSE's 'Trading Holidays' page each year. If a holiday is missing here the engine still won't trade: no index ticks arrive, so the stale-data guard blocks every entry.",
+  "holidays": ["2026-12-25"]
+}

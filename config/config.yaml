@@ -1,0 +1,118 @@
+# Strategy, risk and cost parameters. Secrets live in ../.env.
+#
+# MODE: this build has no order-placement code. "paper" is the only mode.
+mode: paper
+
+# Notional capital used for position sizing and loss limits (rupees).
+capital: 500000
+
+database:
+  host: 127.0.0.1
+  port: 5433
+  user: algo
+  name: algo
+
+market:
+  underlying: NIFTY            # NFO option/future "name" in the instruments dump
+  index_symbol: NIFTY 50       # NSE INDICES tradingsymbol for spot
+  vix_symbol: INDIA VIX
+  strikes_around_atm: 15       # subscribe ATM +/- this many strikes, CE and PE
+  risk_free_rate: 0.065        # for IV/Greeks (Black-Scholes, q=0)
+  holidays_file: config/market-holidays.json
+  events_file: config/events.yaml
+
+session:
+  open: "09:15"
+  or_end: "09:45"              # opening range = 09:15-09:45
+  entry_start: "09:45"
+  entry_end: "14:00"           # no new entries after this
+  square_off: "15:10"          # everything closed by this time
+  close: "15:30"
+  daily_report: "15:35"
+  prepare_at: "08:45"          # login + instruments + warmup
+
+filters:
+  vix_min: 10
+  vix_max: 22
+  vix_max_rise_pct: 8          # vs the 09:20 VIX value
+  gap_max_pct: 1.0             # gap > this and not back in prev-day range by 09:45 => no trade today
+  min_dte: 1                   # trading sessions to expiry (expiry day = 0)
+  max_dte: 4
+  allow_expiry_day: false      # 0DTE disabled until separately validated
+
+regime:
+  vwap_window: 6               # last N 5m closes...
+  vwap_min_count: 5            # ...at least this many on the trend side of VWAP
+  ema_fast: 20                 # on 15m spot
+  ema_slow: 50
+  max_day_range_atr: 0.8       # day range so far < this x daily ATR(14)
+  rsi_period: 14               # on 5m spot
+  rsi_trend_min: 55
+  rsi_trend_max: 75
+  breakout_vol_mult: 1.2       # futures 5m volume vs 20-day same-slot average
+  lookback_days: 20
+  atr_period: 14
+  range_min_vwap_crosses: 4
+  range_max_or_width_atr: 0.4
+  range_rsi_min: 40
+  range_rsi_max: 60
+  enable_iron_condor: true
+
+strikes:
+  short_delta_min: 0.15
+  short_delta_max: 0.30
+  em_multiple: 1.25            # short strike at least this x expected remaining-day move from spot
+  level_atr_buffer: 0.5        # beyond VWAP -/+ this x ATR(5m)
+  widths: [50, 100, 150]
+  min_credit_pct_width: 0.20
+  max_leg_spread_abs: 0.50     # rupees
+  max_leg_spread_pct: 0.03     # of leg mid
+  max_combined_spread_pct_credit: 0.10
+  min_depth_multiple: 3        # top-5 depth >= this x order qty
+  min_volume_lots: 1000
+  min_oi_lots: 5000
+  max_quote_age_sec: 10
+
+exits:
+  stop_credit_multiple: 2.0    # exit when cost to close >= this x credit
+  target_capture_pct: 0.50     # exit when cost to close <= (1 - this) x credit
+  spot_stop_em_fraction: 0.25  # 5m close beyond short strike -/+ this x EM
+  invalidation_closes: 2       # consecutive 5m closes on wrong side of VWAP / outside OR
+
+risk:
+  risk_per_trade_pct: 1.0      # structural max loss per trade, % of capital
+  max_margin_pct: 35
+  daily_loss_pct: 1.5
+  weekly_loss_pct: 3.0
+  monthly_loss_pct: 6.0
+  max_drawdown_pct: 10.0       # from equity peak -> manual halt
+  max_losses_per_day: 2
+  max_consecutive_losses: 4    # -> manual halt
+  max_trades_per_day: 2
+  reentry_cooldown_min: 30
+  vix_spike_halt_pct: 10       # intraday VIX rise vs 09:20 -> no new entries today
+  spot_move_halt_pct: 1.2      # NIFTY move within window -> no new entries today
+  spot_move_window_min: 15
+  stale_index_sec: 5
+  stale_vix_sec: 60            # INDIA VIX ticks less often than the index
+  stale_flatten_sec: 30        # paper positions closed if data is stale this long
+  max_slippage_pct_credit: 5
+
+# Zerodha F&O option charges. VERIFY against zerodha.com/charges before relying
+# on them: STT and exchange rates have been revised several times since 2024.
+costs:
+  brokerage_per_order: 20
+  stt_sell_pct: 0.1            # % of premium, sell side
+  exchange_txn_pct: 0.03503    # NSE, % of premium
+  sebi_per_crore: 10
+  stamp_buy_pct: 0.003
+  gst_pct: 18                  # on brokerage + exchange + SEBI
+
+paper:
+  slippage_ticks: 1            # extra ticks against us beyond walking the order book
+  trade_unvalidated: true      # paper-trade setups with no validated stats yet (testing phase)
+
+confidence:
+  min_trades: 60
+  min_profit_factor: 1.3
+  bootstrap_samples: 2000

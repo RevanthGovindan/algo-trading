@@ -1,0 +1,81 @@
+# algo-options
+
+A paper-trading signal engine for NIFTY intraday credit spreads. It uses Kite Connect for data and Telegram for alerts. Code is Go; storage is Postgres.
+
+**This build cannot place orders.** The Kite client is read-only, and `mode` must be `paper` or the program refuses to start. Every trade is simulated against the live order book and posted to Telegram.
+
+## Layout
+
+```
+.env                      secrets (gitignored): Kite, Telegram, Postgres password
+config/config.yaml        all strategy, risk and cost parameters
+config/market-holidays.json   NSE holidays (keep current)
+config/events.yaml        high-impact event days (no trading); fill this in
+docker-compose.yml        Postgres 16 on 127.0.0.1:5433
+data/kite-session.json    daily Kite access token (gitignored)
+logs/algo.jsonl           structured logs
+cmd/algo                  CLI entry point
+internal/
+  kite          TOTP login (HTTP, no browser), read-only rate-limited client
+  instruments   index/VIX/futures/option-chain resolution from the instrument dump
+  marketdata    WebSocket stream, quotes with depth, 1m candle builder
+  indicators    EMA, RSI, ATR, VWAP: pure functions on completed candles
+  options       Black-Scholes IV and Greeks
+  strategy      regime classifier, NO-TRADE gates, strike selection, exit rules
+  confidence    bucket statistics (Wilson / bootstrap), HIGH…UNVALIDATED
+  risk          sizing, daily/weekly/monthly limits, streaks, halts (has veto)
+  costs         Zerodha F&O charges per order
+  paper         fills by walking 5-level depth plus slippage ticks
+  store         Postgres schema and queries (migrations embedded)
+  notify        Telegram channel (signals, exits, reports) and ops chat (alerts)
+  engine        day lifecycle, event loop, health checks, kill switches
+```
+
+## Setup
+
+```sh
+docker compose up -d                 # Postgres
+go run ./cmd/algo check              # login, instruments, quotes, historical, websocket, DB
+go run ./cmd/algo telegram-setup     # after adding the bot as an admin of your channel
+go run ./cmd/algo telegram-test
+caffeinate -i go run ./cmd/algo run  # long-running; prepares at 08:45 IST each trading day
+```
+
+On a laptop, `caffeinate -i` stops macOS idle sleep while the engine runs. Start it while the Mac is awake: once the Mac has slept, it only "dark-wakes" briefly and `-i` can't keep it up. Closing the lid still sleeps it; plug in power for unattended days. If the machine sleeps, the price feed freezes: the engine blocks new entries and reconnects on wake, but an open paper position goes unmanaged until then.
+
+Other commands:
+
+- `go run ./cmd/algo status` shows the halt state, open paper positions and P&L.
+- `go run ./cmd/algo resume` clears a halt after you've reviewed it.
+
+### Market data access (required)
+
+`check` must show ✓ for **quote/ohlc**, **historical** and **websocket**. The free Kite Connect *Personal* plan allows only orders and the instrument list. The engine needs live ticks with depth, plus historical candles for warmup.
+
+## What happens each day
+
+1. **08:45:** log in with TOTP, load instruments, and pick the nearest NIFTY weekly. Expiry day itself is skipped by default.
+2. **Warmup:** load daily, 5m and 1m history (prior close, daily ATR, time-of-day ATR and volume baselines). Then subscribe to the index, VIX, the near-month future and ATM ±15 strikes, in full depth mode.
+3. **Every completed 5-minute candle from 09:45 to 14:00:**
+   - Run the hard gates: VIX, gap, event day, DTE, data health, and every risk limit.
+   - Classify the day as TREND_UP, TREND_DOWN, RANGE or NONE.
+   - Select strikes, rate confidence, and paper-fill.
+   - Every decision is stored in `evaluations` with all checks, including NO_TRADE.
+4. **Every second while a position is open:** check stop on spread value, stop on spot (5m close), setup invalidation, target, and time exit at 15:10. If data stays unhealthy for 30 seconds, the position is closed (emergency).
+5. **Every minute:** record a snapshot of the subscribed chain to `option_quotes`. This builds our own bid/ask history, which Kite doesn't provide.
+6. **15:35:** send the daily report to the channel.
+
+## Confidence
+
+Confidence comes from **out-of-sample trade outcomes** in the same bucket (setup × DTE × VIX band × time band), not from indicator scores.
+
+- **UNVALIDATED:** fewer than 60 outcomes. This is every bucket today.
+- **HIGH:** the 95% bootstrap lower bound of mean net P&L is > 0, and profit factor ≥ 1.3.
+
+During testing, `paper.trade_unvalidated: true` lets UNVALIDATED setups be paper-traded so evidence accumulates. Once a bucket has enough outcomes and comes out MODERATE or LOW, it stops trading. Telegram messages state plainly that the confidence label is not a probability of profit.
+
+## Before trusting anything
+
+- Fill in `config/events.yaml` and next year's NSE holidays.
+- Verify the cost rates in `config.yaml` against Zerodha's current charges page.
+- The backtester (walk-forward over vendor option data) is not built yet. Paper results alone are a small sample.

@@ -1,0 +1,18 @@
+# Postgres for the algo. Start with: docker compose up -d
+# Password comes from POSTGRES_PASSWORD in .env (docker compose reads .env automatically).
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: algo-options-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: algo
+      POSTGRES_DB: algo
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      TZ: Asia/Kolkata
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - algo-pg:/var/lib/postgresql/data
+volumes:
+  algo-pg:

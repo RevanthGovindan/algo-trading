@@ -1,0 +1,6 @@
+.env
+data/
+logs/
+/algo
+*.log
+/bin/
