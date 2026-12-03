@@ -17,7 +17,9 @@ description: Procedures for running algo-options on the AWS server (ssh alias `a
 - **Secrets:** compose reads `.env` and passes each value through `environment:`. Nothing is mounted or baked into the image. The engine reads the environment first and uses a `.env` file only for local `go run`.
 - **Containers:**
   - `algo-options-pg`: Postgres 16 on `127.0.0.1:5433`, volume `algo-options_algo-pg`.
-  - `algo-options-engine`: profile `engine`, volumes `algo-options_algo-data` (Kite session) and `algo-options_algo-logs`.
+  - `algo-options-engine`: profile `engine`, volume `algo-options_algo-data` (Kite session).
+  - The structured log is at `/home/ec2-user/logs/algo.jsonl` (bind mount via `ALGO_LOG_DIR` in the server `.env`). The dir is owned by `65532:65532`, and files are world-readable, so `tail` works without sudo.
+  - Console logs: `docker compose logs algo`.
   - The engine runs as uid 65532 in a distroless image, so it has no shell. Use `docker compose run --rm algo <cmd>`.
 
 ## Auto-deploy
@@ -77,5 +79,6 @@ In the logs, check for:
 - **Kite login `HTTP 502`:** the IPv6 path; `netx.ForceIPv4` must stay in `main`. Compare `curl -4` vs `curl -6` against `https://api.kite.trade/`.
 - **`no request_token`:** the Kite app needs a one-time browser authorisation at `https://kite.zerodha.com/connect/login?v=3&api_key=<key>`.
 - **No ticks or stale data:** `docker compose run --rm algo check`. It does a real Kite login and rotates the session, so ask first.
+- **No `algo.jsonl` or it stops growing:** the engine can't write the log dir, and it silently drops the file log (console logs still work). Fix with `sudo chown 65532:65532 /home/ec2-user/logs` and `docker compose up -d algo`.
 - **Compose error `X is required`:** that variable is missing from the server `.env`. Compare names only: `cut -d= -f1 .env`.
 - **Duplicate Telegram posts:** a second engine is running (the Mac). Stop it.

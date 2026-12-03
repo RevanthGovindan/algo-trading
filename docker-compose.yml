@@ -65,7 +65,7 @@ services:
       TZ: Asia/Kolkata
     volumes:
       - algo-data:/app/data     # Kite session
-      - algo-logs:/app/logs     # algo.jsonl (structured log)
+      - ${ALGO_LOG_DIR:-./logs}:/app/logs
     stop_signal: SIGINT         # clean shutdown, like Ctrl+C
     stop_grace_period: 30s
     mem_limit: 400m
@@ -76,4 +76,3 @@ services:
 volumes:
   algo-pg:
   algo-data:
-  algo-logs:

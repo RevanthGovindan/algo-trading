@@ -94,6 +94,8 @@ local `go run`.
 # one time on the server
 mkdir -p ~/algo-options && cd ~/algo-options     # put docker-compose.yml + .env here (chmod 600 .env)
 echo COMPOSE_PROFILES=engine >> .env             # make the engine part of plain `up`
+mkdir -p ~/logs && sudo chown 65532:65532 ~/logs  # structured log dir (engine runs as uid 65532)
+echo ALGO_LOG_DIR=/home/ec2-user/logs >> .env
 sudo systemctl enable docker                     # containers come back after reboot
 
 # start / update
