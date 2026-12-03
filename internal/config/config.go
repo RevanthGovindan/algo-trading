@@ -1,10 +1,12 @@
-// Package config loads secrets from .env and parameters from config/config.yaml,
-// both relative to the project root.
+// Package config loads secrets from the environment (falling back to a .env
+// file in the project root, for local runs) and parameters from
+// config/config.yaml.
 package config
 
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -211,10 +213,18 @@ func Load(root string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Secrets: process environment first (docker compose passes them in),
+	// then .env if present (local `go run`).
 	envPath := filepath.Join(root, ".env")
-	env, err := godotenv.Read(envPath)
-	if err != nil {
+	file, err := godotenv.Read(envPath)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("read %s: %w", envPath, err)
+	}
+	env := func(k string) string {
+		if v, ok := os.LookupEnv(k); ok {
+			return v
+		}
+		return file[k]
 	}
 	raw, err := os.ReadFile(filepath.Join(root, "config", "config.yaml"))
 	if err != nil {
@@ -227,15 +237,27 @@ func Load(root string) (*Config, error) {
 		return nil, fmt.Errorf("config.yaml: %w", err)
 	}
 	cfg.Secrets = Secrets{
-		KiteAPIKey:        env["KITE_API_KEY"],
-		KiteAPISecret:     env["KITE_API_SECRET"],
-		KiteUserID:        env["KITE_USER_ID"],
-		KitePassword:      env["KITE_PASSWORD"],
-		KiteTOTPSecret:    env["KITE_TOTP_SECRET"],
-		TelegramBotToken:  env["TELEGRAM_BOT_TOKEN"],
-		TelegramChannelID: env["TELEGRAM_CHANNEL_ID"],
-		TelegramOpsChatID: env["TELEGRAM_OPS_CHAT_ID"],
-		PostgresPassword:  env["POSTGRES_PASSWORD"],
+		KiteAPIKey:        env("KITE_API_KEY"),
+		KiteAPISecret:     env("KITE_API_SECRET"),
+		KiteUserID:        env("KITE_USER_ID"),
+		KitePassword:      env("KITE_PASSWORD"),
+		KiteTOTPSecret:    env("KITE_TOTP_SECRET"),
+		TelegramBotToken:  env("TELEGRAM_BOT_TOKEN"),
+		TelegramChannelID: env("TELEGRAM_CHANNEL_ID"),
+		TelegramOpsChatID: env("TELEGRAM_OPS_CHAT_ID"),
+		PostgresPassword:  env("POSTGRES_PASSWORD"),
+	}
+	// Inside docker compose the database is the "postgres" service, not
+	// 127.0.0.1:5433; compose sets these to point the engine at it.
+	if h := env("ALGO_DB_HOST"); h != "" {
+		cfg.Database.Host = h
+	}
+	if p := env("ALGO_DB_PORT"); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			return nil, fmt.Errorf("ALGO_DB_PORT: %w", err)
+		}
+		cfg.Database.Port = n
 	}
 	return cfg, cfg.validate()
 }
@@ -249,10 +271,10 @@ func (c *Config) validate() error {
 		errs = append(errs, errors.New("capital must be > 0"))
 	}
 	if c.Secrets.KiteAPIKey == "" || c.Secrets.KiteAPISecret == "" {
-		errs = append(errs, errors.New("KITE_API_KEY / KITE_API_SECRET missing in .env"))
+		errs = append(errs, errors.New("KITE_API_KEY / KITE_API_SECRET not set (environment or .env)"))
 	}
 	if c.Secrets.PostgresPassword == "" {
-		errs = append(errs, errors.New("POSTGRES_PASSWORD missing in .env"))
+		errs = append(errs, errors.New("POSTGRES_PASSWORD not set (environment or .env)"))
 	}
 	if c.Strikes.ShortDeltaMin <= 0 || c.Strikes.ShortDeltaMax <= c.Strikes.ShortDeltaMin || c.Strikes.ShortDeltaMax >= 0.5 {
 		errs = append(errs, errors.New("strikes.short_delta_min/max must satisfy 0 < min < max < 0.5"))

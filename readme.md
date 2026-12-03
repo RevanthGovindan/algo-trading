@@ -79,3 +79,31 @@ During testing, `paper.trade_unvalidated: true` lets UNVALIDATED setups be paper
 - Fill in `config/events.yaml` and next year's NSE holidays.
 - Verify the cost rates in `config.yaml` against Zerodha's current charges page.
 - The backtester (walk-forward over vendor option data) is not built yet. Paper results alone are a small sample.
+
+## Deployment (AWS, Docker)
+
+**Build:** the GHCR package is **public** (no registry login on the server). Every push to `main` runs `.github/workflows/build.yml`: `make test`, then builds the
+linux/amd64 image and pushes `ghcr.io/revanthgovindan/algo-trading:<sha>` and `:latest`.
+
+**Run:** the server needs only `docker-compose.yml` and a `.env` next to it. Compose reads `.env`
+and passes each setting to the containers as environment variables (nothing is mounted or baked
+into the image). The engine reads the environment first and falls back to a `.env` file only for
+local `go run`.
+
+```bash
+# one time on the server
+mkdir -p ~/algo-options && cd ~/algo-options     # put docker-compose.yml + .env here (chmod 600 .env)
+echo COMPOSE_PROFILES=engine >> .env             # make the engine part of plain `up`
+sudo systemctl enable docker                     # containers come back after reboot
+
+# start / update
+docker compose pull && docker compose up -d
+docker compose run --rm algo validate            # config + DB (no Kite/Telegram)
+docker compose logs -f algo
+docker compose run --rm algo status              # halts, positions, P&L
+```
+
+Pin a release with `ALGO_TAG=<sha>` in `.env`; rolling back is the same with an older sha.
+
+Notes: the engine forces IPv4 (`internal/netx`) because Kite's IPv6 edge returns 502 from AWS.
+Only one engine may run per Kite key: don't `make up` locally while the server engine is live.

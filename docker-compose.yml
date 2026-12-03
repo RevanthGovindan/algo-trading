@@ -1,5 +1,22 @@
-# Postgres for the algo. Start with: docker compose up -d
-# Password comes from POSTGRES_PASSWORD in .env (docker compose reads .env automatically).
+# algo-options: Postgres + the paper-trading engine.
+#
+# The engine image is built and pushed by GitHub Actions to GHCR; this file
+# only pulls and runs it. All secrets come from a .env file next to this file
+# (docker compose reads it automatically for the ${...} below) or from the
+# shell environment. Nothing secret is baked into the image or mounted.
+#
+#   docker compose pull                         # fetch the latest image
+#   docker compose --profile engine up -d       # Postgres + engine
+#   docker compose up -d                        # Postgres only
+#   docker compose run --rm algo status         # any CLI subcommand
+#   docker compose logs -f algo                 # live engine logs
+#
+# The engine is behind the "engine" profile so a plain `up` never starts a
+# second engine by accident (two engines = two Kite logins and duplicate
+# Telegram posts). On the server, add COMPOSE_PROFILES=engine to .env to make
+# it the default there.
+name: algo-options
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -8,11 +25,55 @@ services:
     environment:
       POSTGRES_USER: algo
       POSTGRES_DB: algo
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       TZ: Asia/Kolkata
+    # Small-server tuning; plenty for this workload.
+    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=20"]
     ports:
-      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:5433:5432"   # host-only, for psql / local `go run`
     volumes:
       - algo-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U algo -d algo"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  algo:
+    image: ${ALGO_IMAGE:-ghcr.io/revanthgovindan/algo-trading}:${ALGO_TAG:-latest}
+    container_name: algo-options-engine
+    profiles: ["engine"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Kite (read-only market data; this build cannot place orders)
+      KITE_API_KEY: ${KITE_API_KEY:?KITE_API_KEY is required}
+      KITE_API_SECRET: ${KITE_API_SECRET:?KITE_API_SECRET is required}
+      KITE_USER_ID: ${KITE_USER_ID:?KITE_USER_ID is required}
+      KITE_PASSWORD: ${KITE_PASSWORD:?KITE_PASSWORD is required}
+      KITE_TOTP_SECRET: ${KITE_TOTP_SECRET:?KITE_TOTP_SECRET is required}
+      # Telegram: channel gets signals/exits/reports, ops chat gets alerts
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?TELEGRAM_BOT_TOKEN is required}
+      TELEGRAM_CHANNEL_ID: ${TELEGRAM_CHANNEL_ID:-}
+      TELEGRAM_OPS_CHAT_ID: ${TELEGRAM_OPS_CHAT_ID:-}
+      # Database: the postgres service above
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      ALGO_DB_HOST: postgres
+      ALGO_DB_PORT: "5432"
+      TZ: Asia/Kolkata
+    volumes:
+      - algo-data:/app/data     # Kite session
+      - algo-logs:/app/logs     # algo.jsonl (structured log)
+    stop_signal: SIGINT         # clean shutdown, like Ctrl+C
+    stop_grace_period: 30s
+    mem_limit: 400m
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
 volumes:
   algo-pg:
+  algo-data:
+  algo-logs:

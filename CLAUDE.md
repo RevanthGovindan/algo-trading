@@ -1,0 +1,46 @@
+# algo-options: working rules
+
+Paper-trading signal engine for NIFTY options on Zerodha Kite. Written in Go, stores data in Postgres, and posts to a Telegram channel. Everything runs in Docker (`docker-compose.yml`).
+
+## Hard rules
+- **No real orders, ever.** The Kite client is read-only by design and `config.validate()` requires `mode: paper`. Never add order placement, modification or cancellation code, or a non-paper mode, unless the user explicitly asks.
+- **Capital preservation over activity.** When evidence is weak, the right output is NO TRADE. Don't loosen filters or risk limits to "get trades". Change rules only on evidence, never after a single bad day.
+- **Secrets:** never print, log, commit or send `.env` values, the Kite session, or Telegram tokens. Read them with `cut -d= -f1` (names only) or compare with `cmp`. `.env`, `data/` and `logs/` are gitignored and dockerignored and must stay that way.
+- **All config lives in this directory** (`config/`, `.env`). Don't put config anywhere else.
+- **AWS server: nothing moves there without the user's explicit OK for that specific action.** This covers scp, compose pull/up, restarts, package installs, deleting containers or volumes, and `git push` to `main` (it publishes a new `:latest` image). Read-only inspection (logs, status) is fine; say what you're checking. Before asking, list exactly what will change.
+- **Only one engine per Kite key.** The live engine runs on the server. Never `make up` or `go run ./cmd/algo run` locally while it's live: that means a second Kite login and duplicate Telegram posts.
+- Commit or push only when asked.
+
+## Layout
+- `cmd/algo`: CLI with `run | check | login | telegram-setup | telegram-test | status | resume | validate`.
+  - `check` does a real Kite login, so it rotates the session; don't run it casually on the server.
+  - `validate` is offline: config, calendar and DB only.
+- `internal/`:
+  - `config`: secrets come from the environment first, then a `.env` file (local only); parameters from `config/config.yaml`; `ALGO_DB_HOST` and `ALGO_DB_PORT` override the DB address.
+  - `calendar`: IST time, holidays, events.
+  - `kite`: TOTP login, read-only client.
+  - `instruments`, `marketdata` (ticker, 1m candles), `indicators`, `options` (Black-Scholes, IV, implied forward), `strategy` (regime, selector, exits), `confidence`, `risk`, `paper` (book-walk fills), `costs`.
+  - `store`: Postgres, with migrations embedded from `internal/store/migrations`.
+  - `notify`: Telegram.
+  - `netx`: forces IPv4.
+  - `engine`: the day loop.
+- `config/`:
+  - `config.yaml`: all strategy and risk parameters.
+  - `market-holidays.json`, `events.yaml`: the user maintains these.
+- `Dockerfile`: multi-stage build, distroless and non-root (uid 65532). Contains the binary plus `config/`; never secrets. **The GHCR image is public**, so anything in `config/` or the binary is world-readable.
+- `docker-compose.yml`: `postgres` plus `algo` (the latter behind the `engine` profile). Image `ghcr.io/revanthgovindan/algo-trading:${ALGO_TAG:-latest}`. Every secret is passed as `environment:` from the `.env` next to the compose file. Named volumes: `algo-pg`, `algo-data`, `algo-logs`.
+- `.github/workflows/build.yml`: on push to `main`, runs `make test`, then builds the linux/amd64 image and pushes it to GHCR (`:<sha>` and `:latest`). Images are built only in CI; the server never builds.
+- `Makefile`: `make help`. All targets are local dev: test, image, db, up, down, logs, status, clean.
+
+## Verify changes
+- `make test` (go vet plus unit tests) after any Go change.
+- `make image` then `make status` (or `ALGO_IMAGE=algo-options ALGO_TAG=local docker compose run --rm algo validate`) to check the image locally without touching Kite or Telegram.
+- Live behaviour shows only during market hours (09:15–15:30 IST). The engine evaluates every 5 minutes; every decision, including NO_TRADE and its reasons, is stored in the `evaluations` table.
+
+## Known gotchas
+- Kite's IPv6 edge returns 502 from AWS. `netx.ForceIPv4()` in `main` handles it; keep it.
+- A new Kite app or API key needs a one-time browser authorisation, otherwise login fails with "no request_token".
+- NIFTY options price off the forward, not spot. IV and Greeks use the put-call-parity implied forward (`options.ImpliedForward`).
+- The macOS make is GNU Make 3.81 (no `--eval`); CI uses a newer make. Keep the Makefile 3.81-compatible.
+
+For server and deploy procedures, use the `server-ops` skill (`.claude/skills/server-ops/SKILL.md`).

@@ -7,6 +7,7 @@
 //	go run ./cmd/algo telegram-test   # send a test message to the channel
 //	go run ./cmd/algo status          # halt state, open positions, P&L
 //	go run ./cmd/algo resume          # clear a halt after manual review
+//	go run ./cmd/algo validate        # offline check: config, calendar, DB + migrations (used by deploys)
 package main
 
 import (
@@ -31,6 +32,7 @@ import (
 	"github.com/revanthg/algo-options/internal/instruments"
 	"github.com/revanthg/algo-options/internal/kite"
 	"github.com/revanthg/algo-options/internal/marketdata"
+	"github.com/revanthg/algo-options/internal/netx"
 	"github.com/revanthg/algo-options/internal/notify"
 	"github.com/revanthg/algo-options/internal/risk"
 	"github.com/revanthg/algo-options/internal/store"
@@ -39,6 +41,7 @@ import (
 func main() {
 	root := flag.String("root", ".", "project root (contains .env and config/)")
 	flag.Parse()
+	netx.ForceIPv4()
 	cmd := flag.Arg(0)
 	if cmd == "" {
 		cmd = "help"
@@ -69,8 +72,10 @@ func main() {
 		err = status(ctx, cfg)
 	case "resume":
 		err = resume(ctx, cfg)
+	case "validate":
+		err = validate(ctx, cfg, log)
 	default:
-		fmt.Println("usage: algo [-root DIR] run|check|login|telegram-setup|telegram-test|status|resume")
+		fmt.Println("usage: algo [-root DIR] run|check|login|telegram-setup|telegram-test|status|resume|validate")
 	}
 	if err != nil {
 		fail(err)
@@ -154,6 +159,19 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		log.Warn("TELEGRAM_CHANNEL_ID not set: channel messages go to the ops chat. Run `algo telegram-setup`.")
 	}
 	return engine.New(cfg, log, st, tg, cal).Run(ctx)
+}
+
+// validate checks everything a deploy can break without touching Kite or
+// Telegram: config parses and validates (done by Load), calendar files load,
+// the database is reachable and migrations apply.
+func validate(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
+	st, _, _, err := deps(ctx, cfg, log)
+	if err != nil {
+		return err
+	}
+	st.Close()
+	fmt.Println("valid: config, calendar, database")
+	return nil
 }
 
 func creds(cfg *config.Config) kite.Credentials {

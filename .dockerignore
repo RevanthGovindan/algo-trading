@@ -1,0 +1,9 @@
+# Never bake secrets or runtime state into the image.
+.env
+data/
+logs/
+bin/
+dist/
+.git/
+.github/
+*.log
