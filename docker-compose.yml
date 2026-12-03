@@ -66,7 +66,7 @@ services:
     volumes:
       - algo-data:/app/data     # Kite session
       - ${ALGO_LOG_DIR:-./logs}:/app/logs
-    stop_signal: SIGINT         # clean shutdown, like Ctrl+C
+    stop_signal: SIGINT 
     stop_grace_period: 30s
     mem_limit: 400m
     logging:
