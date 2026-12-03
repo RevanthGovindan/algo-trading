@@ -16,7 +16,7 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "15 10 * * 1-5"   # 15:45 IST, after the daily report
+    - cron: "15 10 * * 1-5" # 15:45 IST, after the daily report
   workflow_dispatch:
     inputs:
       force_deploy:
@@ -26,7 +26,7 @@ on:
 
 permissions:
   contents: read
-  packages: write   # push to ghcr.io with the built-in GITHUB_TOKEN
+  packages: write # push to ghcr.io with the built-in GITHUB_TOKEN
 
 concurrency:
   group: build-and-deploy
@@ -75,7 +75,6 @@ jobs:
 
   deploy:
     needs: build
-    # Runs after a successful build, or alone on the 15:45 schedule.
     if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
