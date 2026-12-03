@@ -7,7 +7,7 @@ Paper-trading signal engine for NIFTY options on Zerodha Kite. Written in Go, st
 - **Capital preservation over activity.** When evidence is weak, the right output is NO TRADE. Don't loosen filters or risk limits to "get trades". Change rules only on evidence, never after a single bad day.
 - **Secrets:** never print, log, commit or send `.env` values, the Kite session, or Telegram tokens. Read them with `cut -d= -f1` (names only) or compare with `cmp`. `.env`, `data/` and `logs/` are gitignored and dockerignored and must stay that way.
 - **All config lives in this directory** (`config/`, `.env`). Don't put config anywhere else.
-- **AWS server: nothing moves there without the user's explicit OK for that specific action.** This covers scp, compose pull/up, restarts, package installs, deleting containers or volumes, and `git push` to `main` (it publishes a new `:latest` image). Read-only inspection (logs, status) is fine; say what you're checking. Before asking, list exactly what will change.
+- **AWS server: nothing moves there without the user's explicit OK for that specific action.** This covers scp, compose pull/up, restarts, package installs, deleting containers or volumes, and `git push` to `main` (it publishes a new image and auto-deploys it outside market hours). Read-only inspection (logs, status) is fine; say what you're checking. Before asking, list exactly what will change.
 - **Only one engine per Kite key.** The live engine runs on the server. Never `make up` or `go run ./cmd/algo run` locally while it's live: that means a second Kite login and duplicate Telegram posts.
 - Commit or push only when asked.
 
@@ -29,7 +29,7 @@ Paper-trading signal engine for NIFTY options on Zerodha Kite. Written in Go, st
   - `market-holidays.json`, `events.yaml`: the user maintains these.
 - `Dockerfile`: multi-stage build, distroless and non-root (uid 65532). Contains the binary plus `config/`; never secrets. **The GHCR image is public**, so anything in `config/` or the binary is world-readable.
 - `docker-compose.yml`: `postgres` plus `algo` (the latter behind the `engine` profile). Image `ghcr.io/revanthgovindan/algo-trading:${ALGO_TAG:-latest}`. Every secret is passed as `environment:` from the `.env` next to the compose file. Named volumes: `algo-pg`, `algo-data`, `algo-logs`.
-- `.github/workflows/build.yml`: on push to `main`, runs `make test`, then builds the linux/amd64 image and pushes it to GHCR (`:<sha>` and `:latest`). Images are built only in CI; the server never builds.
+- `.github/workflows/build.yml`: on push to `main`, runs `make test`, then builds the linux/amd64 image and pushes it to GHCR (`:<sha>` and `:latest`). The `deploy` job then SSHes to the server with a key locked by a forced command to: pull the image, validate it, recreate the engine, and check that it's running. It skips Mon–Fri 09:00–15:40 IST unless run with `force_deploy`, and a 15:45 IST weekday schedule catches up. Secrets: `DEPLOY_HOST`, `DEPLOY_SSH_KEY`, `DEPLOY_KNOWN_HOSTS`. Images are built only in CI; the server never builds.
 - `Makefile`: `make help`. All targets are local dev: test, image, db, up, down, logs, status, clean.
 
 ## Verify changes

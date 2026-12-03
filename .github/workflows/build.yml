@@ -1,24 +1,38 @@
-name: build
+name: build-and-deploy
 
-# Tests, then builds the engine image and pushes it to GHCR as
-#   ghcr.io/<owner>/<repo>:<commit-sha>  and  :latest
-# The server runs it with `docker compose pull && docker compose up -d`.
+# 1. build:  tests, builds the engine image, pushes it to GHCR as
+#            ghcr.io/<owner>/<repo>:<commit-sha> and :latest
+# 2. deploy: SSHes to the server, where the deploy key is locked (forced
+#            command in authorized_keys) to: pull the new image, validate it,
+#            recreate the engine, confirm it is running.
+#
+# Deploys never restart the engine during market hours (Mon-Fri 09:00-15:40
+# IST) unless run manually with force_deploy. A weekday 15:45 IST run picks up
+# anything pushed during the session.
 
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: "15 10 * * 1-5"   # 15:45 IST, after the daily report
   workflow_dispatch:
+    inputs:
+      force_deploy:
+        description: "Deploy even during market hours (restarts a live session)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   packages: write   # push to ghcr.io with the built-in GITHUB_TOKEN
 
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-and-deploy
   cancel-in-progress: false
 
 jobs:
   build:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -56,3 +70,33 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build
+    # Runs after a successful build, or alone on the 15:45 schedule.
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Market-hours guard
+        id: guard
+        run: |
+          dow=$(TZ=Asia/Kolkata date +%u); hm=$(TZ=Asia/Kolkata date +%H%M)
+          if [ "${{ inputs.force_deploy }}" != "true" ] && [ "$dow" -le 5 ] && [ "$hm" -ge 0900 ] && [ "$hm" -le 1540 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::Market hours ($hm IST): image pushed but not deployed. It deploys at 15:45 IST, or re-run with force_deploy."
+          fi
+
+      - name: Pull and restart on server
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # The server ignores what we send and runs its forced command.
+          ssh -i ~/.ssh/deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            "ec2-user@$DEPLOY_HOST" deploy

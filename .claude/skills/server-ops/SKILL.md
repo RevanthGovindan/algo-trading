@@ -20,6 +20,16 @@ description: Procedures for running algo-options on the AWS server (ssh alias `a
   - `algo-options-engine`: profile `engine`, volumes `algo-options_algo-data` (Kite session) and `algo-options_algo-logs`.
   - The engine runs as uid 65532 in a distroless image, so it has no shell. Use `docker compose run --rm algo <cmd>`.
 
+## Auto-deploy
+- The `deploy` job in `build.yml` runs after the build, or alone at 15:45 IST on weekdays. It skips Mon–Fri 09:00–15:40 IST unless `force_deploy` is set.
+- It SSHes as `ec2-user` with `~/workspace/aws-keys/algo-trading-github-deploy` (GitHub secret `DEPLOY_SSH_KEY`).
+- On the server, `~/.ssh/authorized_keys` restricts that key to:
+  ```
+  command="cd ~/algo-options && docker compose pull -q algo && docker compose run --rm algo validate && docker compose up -d algo && sleep 20 && docker compose ps --status running --quiet algo | grep -q . && echo deployed",restrict ssh-ed25519 AAAA… algo-trading-github-deploy
+  ```
+- Changing the deploy steps means changing that line on the server (needs OK). Keep the line free of inner double quotes.
+- **A validate failure leaves the old container running,** but `:latest` now points to the bad image locally, so pin `ALGO_TAG=<last good sha>` in `.env` until it's fixed.
+
 ## Server facts
 - **Host:** ssh alias `algo-trading`, user `ec2-user`. Amazon Linux 2023, x86_64, 1 GB RAM, ap-south-1.
 - **Compose:** v5.x installed by the user.
