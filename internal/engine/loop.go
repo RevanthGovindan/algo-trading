@@ -19,7 +19,26 @@ import (
 	"github.com/revanthg/algo-options/internal/strategy"
 )
 
-const candleGrace = 2 * time.Second
+const (
+	candleGrace  = 2 * time.Second
+	readyTimeout = 2 * time.Minute
+)
+
+// sendReady tells the ops chat the day is set up and the feed is live, so a
+// missing message by ~08:50 is itself the alarm.
+func (e *Engine) sendReady(ctx context.Context, d *day, now time.Time) {
+	open := 0
+	if d.pos != nil {
+		open = 1
+	}
+	e.tg.Ops(ctx, formatReady(readyView{
+		Now: now, Mode: e.cfg.Mode, Expiry: d.expiry, DTE: d.dte, IsExpiryDay: d.isExpiry,
+		Lot: d.uni.Future.LotSize, PrevClose: d.ctx.PrevClose, DailyATR: d.ctx.DailyATR,
+		Halt: e.risk.Halt, DayPnL: e.risk.DayPnL(now), WeekPnL: e.risk.WeekPnL(now), MonthPnL: e.risk.MonthPnL(now),
+		Equity: e.risk.Equity(), OpenPositions: open,
+		SessionOpen: e.cfg.Session.Open.On(now), EntryStart: e.cfg.Session.EntryStart.On(now), EntryEnd: e.cfg.Session.EntryEnd.On(now),
+	}))
+}
 
 func (e *Engine) loop(ctx context.Context, d *day) error {
 	sec := time.NewTicker(time.Second)
@@ -32,6 +51,10 @@ func (e *Engine) loop(ctx context.Context, d *day) error {
 			return context.Canceled
 		case st := <-d.stream.Status:
 			e.log.Info("ticker", "status", st)
+			if st == "connected" && !d.readySent {
+				d.readySent = true
+				e.sendReady(ctx, d, time.Now().In(calendar.IST))
+			}
 		case tk := <-d.stream.C:
 			e.onTick(d, tk)
 		case now := <-sec.C:
@@ -40,6 +63,14 @@ func (e *Engine) loop(ctx context.Context, d *day) error {
 			d.fut1.Flush(now, candleGrace)
 			inSession := !now.Before(s.Open.On(now)) && now.Before(s.Close.On(now))
 
+			// Startup watchdog: pre-market there are no health checks, so
+			// say so loudly if the feed hasn't connected 2 minutes after start.
+			if !d.readySent && !d.readyAlerted && now.Sub(d.preparedAt) >= readyTimeout {
+				d.readyAlerted = true
+				e.log.Warn("live feed not connected after startup", "waited", readyTimeout)
+				e.st.Event(ctx, "WARN", "not_ready", "live feed not connected after startup", nil)
+				e.tg.Ops(ctx, "⚠️ <b>Algo NOT ready</b>: live data feed not connected "+readyTimeout.String()+" after startup. No entries until it connects; a ✅ ready message follows if it recovers.")
+			}
 			if inSession {
 				e.checkHealth(ctx, d, now)
 				e.checkVolatilityHalt(ctx, d, now)

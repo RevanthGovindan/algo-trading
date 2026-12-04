@@ -41,6 +41,7 @@ Paper-trading signal engine for NIFTY options on Zerodha Kite. Written in Go, st
 - Kite's IPv6 edge returns 502 from AWS. `netx.ForceIPv4()` in `main` handles it; keep it.
 - A new Kite app or API key needs a one-time browser authorisation, otherwise login fails with "no request_token".
 - NIFTY options price off the forward, not spot. IV and Greeks use the put-call-parity implied forward (`options.ImpliedForward`).
+- The engine connects at 08:45, so ticks arrive before the 09:15 open: the connect snapshot shows the previous close, and 09:00–09:08 is the pre-open auction. Candle builders only accept ticks inside the session window (`Builder.Session`). Before that fix (found 2026-12-04), pre-open prints set DayOpen to the previous close, making the gap read 0%. They also widened the day range and created fake breakout candles with no historical volume average.
 - The macOS make is GNU Make 3.81 (no `--eval`); CI uses a newer make. Keep the Makefile 3.81-compatible.
 
 For server and deploy procedures, use the `server-ops` skill (`.claude/skills/server-ops/SKILL.md`).

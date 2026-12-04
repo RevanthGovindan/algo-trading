@@ -68,6 +68,12 @@ type Builder struct {
 	Done     []ind.Candle
 	cur      *ind.Candle
 	lastCum  float64
+
+	// Optional trading-session window [From, Until). Ticks outside it (the
+	// 08:45 connect snapshot, the 09:00-09:08 pre-open auction, post-close)
+	// never become candles; they only keep the cumulative-volume baseline in
+	// sync so the first in-session candle gets the right volume.
+	From, Until time.Time
 }
 
 func NewBuilder(interval time.Duration) *Builder { return &Builder{Interval: interval} }
@@ -75,8 +81,17 @@ func NewBuilder(interval time.Duration) *Builder { return &Builder{Interval: int
 // Seed sets completed history (e.g. today's candles from the historical API).
 func (b *Builder) Seed(cs []ind.Candle) { b.Done = append([]ind.Candle(nil), cs...) }
 
+// Session limits candle building to [from, until).
+func (b *Builder) Session(from, until time.Time) { b.From, b.Until = from, until }
+
 func (b *Builder) Update(t time.Time, price, cumVol float64) {
 	if price <= 0 {
+		return
+	}
+	if !b.From.IsZero() && (t.Before(b.From) || !t.Before(b.Until)) {
+		if cumVol > 0 {
+			b.lastCum = cumVol
+		}
 		return
 	}
 	start := t.Truncate(b.Interval)

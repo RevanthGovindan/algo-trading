@@ -5,11 +5,13 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/revanthg/algo-options/internal/calendar"
 	"github.com/revanthg/algo-options/internal/confidence"
 	"github.com/revanthg/algo-options/internal/costs"
 	"github.com/revanthg/algo-options/internal/notify"
+	"github.com/revanthg/algo-options/internal/risk"
 	"github.com/revanthg/algo-options/internal/strategy"
 )
 
@@ -172,4 +174,44 @@ func deref(s *string) string {
 		return ""
 	}
 	return *s
+}
+
+type readyView struct {
+	Now                       time.Time
+	Mode                      string
+	Expiry                    time.Time
+	DTE                       int
+	IsExpiryDay               bool
+	Lot                       int
+	PrevClose, DailyATR       float64
+	Halt                      *risk.Halt
+	DayPnL, WeekPnL, MonthPnL float64
+	Equity                    float64
+	OpenPositions             int
+	SessionOpen               time.Time
+	EntryStart, EntryEnd      time.Time
+}
+
+func formatReady(v readyView) string {
+	var b strings.Builder
+	title := "☀️ <b>Algo ready</b>"
+	if !v.Now.Before(v.SessionOpen) {
+		title = "🔄 <b>Algo ready (started mid-session)</b>"
+	}
+	fmt.Fprintf(&b, "%s — %s\n", title, v.Now.In(calendar.IST).Format("Mon 02 Jan 15:04"))
+	fmt.Fprintf(&b, "Mode: %s • live data connected\n", notify.Esc(v.Mode))
+	fmt.Fprintf(&b, "Expiry %s (DTE %d) • lot %d\n", v.Expiry.In(calendar.IST).Format("Mon 02 Jan"), v.DTE, v.Lot)
+	if v.IsExpiryDay {
+		b.WriteString("Today is an expiry day: trading the next expiry.\n")
+	}
+	fmt.Fprintf(&b, "Prev close %.1f • daily ATR %.0f\n", v.PrevClose, v.DailyATR)
+	if v.Halt.Active(v.Now) {
+		fmt.Fprintf(&b, "🛑 <b>HALTED</b> (%s): %s\n", v.Halt.Scope, notify.Esc(v.Halt.Reason))
+	} else {
+		b.WriteString("Risk: not halted\n")
+	}
+	fmt.Fprintf(&b, "P&amp;L day %s • week %s • month %s\n", srs(v.DayPnL), srs(v.WeekPnL), srs(v.MonthPnL))
+	fmt.Fprintf(&b, "Paper equity %s • open positions %d\n", rs(v.Equity), v.OpenPositions)
+	fmt.Fprintf(&b, "Entries %s–%s IST", v.EntryStart.In(calendar.IST).Format("15:04"), v.EntryEnd.In(calendar.IST).Format("15:04"))
+	return b.String()
 }

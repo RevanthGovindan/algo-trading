@@ -82,7 +82,11 @@ func (e *Engine) warmup(ctx context.Context, d *day, now time.Time) error {
 
 	d.spot1 = marketdata.NewBuilder(time.Minute)
 	d.fut1 = marketdata.NewBuilder(time.Minute)
-	open := e.cfg.Session.Open.On(now)
+	// Only regular-session ticks build candles (no pre-open / connect snapshot).
+	ist := now.In(calendar.IST)
+	open, closeAt := e.cfg.Session.Open.On(ist), e.cfg.Session.Close.On(ist)
+	d.spot1.Session(open, closeAt)
+	d.fut1.Session(open, closeAt)
 	if now.After(open) {
 		s1, err := d.kc.Historical(ctx, idx, "minute", open, now, false)
 		if err != nil {

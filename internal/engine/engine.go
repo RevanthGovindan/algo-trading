@@ -122,6 +122,10 @@ type day struct {
 	incidents   int
 	reported    bool
 	squaredOff  bool
+
+	preparedAt   time.Time // when the stream was started
+	readySent    bool      // "ready" ops message sent (first connect)
+	readyAlerted bool      // "not connected" ops alert sent
 }
 
 type livePos struct {
@@ -175,6 +179,7 @@ func (e *Engine) runDay(ctx context.Context, now time.Time) error {
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	d.stream = marketdata.NewStream(e.cfg.Secrets.KiteAPIKey, sess.AccessToken)
+	d.preparedAt = time.Now().In(calendar.IST)
 	e.resubscribe(d, d.ctx.PrevClose)
 	go d.stream.Serve(streamCtx)
 
