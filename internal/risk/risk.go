@@ -35,33 +35,42 @@ func (h *Halt) Active(now time.Time) bool {
 }
 
 type ClosedTrade struct {
-	Setup    strategy.Setup
-	ClosedAt time.Time
-	NetPnL   float64
-	Reason   strategy.ExitReason
+	Underlying string
+	Setup      strategy.Setup
+	ClosedAt   time.Time
+	NetPnL     float64
+	Reason     strategy.ExitReason
 }
 
 type Manager struct {
 	cfg     config.Risk
 	capital float64
 
-	closed      []ClosedTrade // this month, in order
-	allPnL      []float64     // all-time closed P&L in order
-	openedToday int
+	// Loss limits, halts, drawdown and consecutive losses are shared across
+	// all indices; trade counts and re-entry cooldowns are per index.
+	closed      []ClosedTrade  // this month, in order
+	allPnL      []float64      // all-time closed P&L in order
+	openedToday map[string]int // per underlying
 	Halt        *Halt
-	lastStop    map[strategy.Setup]time.Time
+	lastStop    map[string]time.Time // underlying|setup
 }
 
 func New(cfg config.Risk, capital float64) *Manager {
-	return &Manager{cfg: cfg, capital: capital, lastStop: map[strategy.Setup]time.Time{}}
+	return &Manager{cfg: cfg, capital: capital, openedToday: map[string]int{}, lastStop: map[string]time.Time{}}
 }
 
+func stopKey(u string, s strategy.Setup) string { return u + "|" + string(s) }
+
 // Load seeds state after a restart.
-func (m *Manager) Load(monthClosed []ClosedTrade, allPnL []float64, openedToday int, halt *Halt) {
-	m.closed, m.allPnL, m.openedToday, m.Halt = monthClosed, allPnL, openedToday, halt
+func (m *Manager) Load(monthClosed []ClosedTrade, allPnL []float64, openedToday map[string]int, halt *Halt) {
+	m.closed, m.allPnL, m.Halt = monthClosed, allPnL, halt
+	m.openedToday = map[string]int{}
+	for u, n := range openedToday {
+		m.openedToday[u] = n
+	}
 	for _, c := range monthClosed {
 		if isStop(c.Reason) {
-			m.lastStop[c.Setup] = c.ClosedAt
+			m.lastStop[stopKey(c.Underlying, c.Setup)] = c.ClosedAt
 		}
 	}
 }
@@ -131,8 +140,9 @@ func (m *Manager) MaxLotsByMargin(maxLossPerLot float64) int {
 	return int(math.Floor(m.capital * m.cfg.MaxMarginPct / 100 / (1.5 * maxLossPerLot)))
 }
 
-// CanOpen returns the risk checks for a new position.
-func (m *Manager) CanOpen(now time.Time, setup strategy.Setup, openPositions int) []strategy.Check {
+// CanOpen returns the risk checks for a new position on underlying u.
+// openHere is u's open positions, openTotal across all indices.
+func (m *Manager) CanOpen(now time.Time, u string, setup strategy.Setup, openHere, openTotal int) []strategy.Check {
 	c := m.cfg
 	cap := m.capital
 	var cs []strategy.Check
@@ -140,17 +150,18 @@ func (m *Manager) CanOpen(now time.Time, setup strategy.Setup, openPositions int
 		cs = append(cs, strategy.Check{Name: "risk:" + name, Pass: ok, Detail: fmt.Sprintf(f, a...)})
 	}
 	add("no_halt", !m.Halt.Active(now), "%s", haltText(m.Halt, now))
-	add("one_position", openPositions == 0, "%d open", openPositions)
-	add("trades_per_day", m.openedToday < c.MaxTradesPerDay, "%d of %d today", m.openedToday, c.MaxTradesPerDay)
+	add("one_position", openHere == 0, "%d open on %s", openHere, u)
+	add("open_positions", openTotal < c.MaxOpenPositions, "%d open across indices (max %d)", openTotal, c.MaxOpenPositions)
+	add("trades_per_day", m.openedToday[u] < c.MaxTradesPerDay, "%d of %d today on %s", m.openedToday[u], c.MaxTradesPerDay, u)
 	add("losses_per_day", m.lossesToday(now) < c.MaxLossesPerDay, "%d losses today", m.lossesToday(now))
 	add("daily_loss", -m.DayPnL(now) < cap*c.DailyLossPct/100, "day P&L ₹%.0f, limit -₹%.0f", m.DayPnL(now), cap*c.DailyLossPct/100)
 	add("weekly_loss", -m.WeekPnL(now) < cap*c.WeeklyLossPct/100, "week P&L ₹%.0f, limit -₹%.0f", m.WeekPnL(now), cap*c.WeeklyLossPct/100)
 	add("monthly_loss", -m.MonthPnL(now) < cap*c.MonthlyLossPct/100, "month P&L ₹%.0f, limit -₹%.0f", m.MonthPnL(now), cap*c.MonthlyLossPct/100)
 	add("drawdown", m.Drawdown() < cap*c.MaxDrawdownPct/100, "drawdown ₹%.0f, limit ₹%.0f", m.Drawdown(), cap*c.MaxDrawdownPct/100)
 	add("consecutive_losses", m.ConsecutiveLosses() < c.MaxConsecutiveLosses, "%d in a row", m.ConsecutiveLosses())
-	last, ok := m.lastStop[setup]
+	last, ok := m.lastStop[stopKey(u, setup)]
 	cool := !ok || now.Sub(last) >= time.Duration(c.ReentryCooldownMin)*time.Minute
-	add("reentry_cooldown", cool, "last stop on %s: %s", setup, fmtTime(last, ok))
+	add("reentry_cooldown", cool, "last stop on %s %s: %s", u, setup, fmtTime(last, ok))
 	return cs
 }
 
@@ -168,14 +179,14 @@ func fmtTime(t time.Time, ok bool) string {
 	return t.In(calendar.IST).Format("Jan 2 15:04")
 }
 
-func (m *Manager) OnOpened() { m.openedToday++ }
+func (m *Manager) OnOpened(u string) { m.openedToday[u]++ }
 
 // OnClosed records a closed trade and returns a new halt if a limit was hit.
 func (m *Manager) OnClosed(t ClosedTrade, cal *calendar.Calendar) *Halt {
 	m.closed = append(m.closed, t)
 	m.allPnL = append(m.allPnL, t.NetPnL)
 	if isStop(t.Reason) {
-		m.lastStop[t.Setup] = t.ClosedAt
+		m.lastStop[stopKey(t.Underlying, t.Setup)] = t.ClosedAt
 	}
 	now := t.ClosedAt
 	c, cap := m.cfg, m.capital
@@ -225,4 +236,4 @@ func rank(s Scope) int {
 	return 0
 }
 
-func (m *Manager) ResetDay() { m.openedToday = 0 }
+func (m *Manager) ResetDay() { m.openedToday = map[string]int{} }

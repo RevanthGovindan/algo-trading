@@ -11,6 +11,7 @@ import (
 	"github.com/revanthg/algo-options/internal/confidence"
 	"github.com/revanthg/algo-options/internal/costs"
 	"github.com/revanthg/algo-options/internal/notify"
+	"github.com/revanthg/algo-options/internal/prob"
 	"github.com/revanthg/algo-options/internal/risk"
 	"github.com/revanthg/algo-options/internal/strategy"
 )
@@ -19,6 +20,24 @@ var setupName = map[strategy.Setup]string{
 	strategy.BullPut:    "Bull Put Spread",
 	strategy.BearCall:   "Bear Call Spread",
 	strategy.IronCondor: "Iron Condor",
+	strategy.LongCall:   "Long Call (option buy)",
+	strategy.LongPut:    "Long Put (option buy)",
+}
+
+func pct(x float64) string { return fmt.Sprintf("%.0f%%", x*100) }
+
+// formatProbability is the model estimate plus the honest caveats; the
+// track record (confidence) is shown separately.
+func formatProbability(p prob.Result) string {
+	if p.Paths == 0 {
+		return "<b>Probability</b>: not estimated\n"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "<b>Probability of profit (model): %s</b>\n", pct(p.PoP))
+	fmt.Fprintf(&b, "Exit odds: target %s • stop %s • time/no-follow-through %s\n", pct(p.PTarget), pct(p.PStop), pct(p.PTime))
+	fmt.Fprintf(&b, "<i>Monte Carlo, %d paths to square-off (%dm), IV %.1f%% held constant, our stop/target/costs applied. "+
+		"A model with no edge assumed — not a track record.</i>\n", p.Paths, p.HorizonMin, p.Sigma*100)
+	return b.String()
 }
 
 func rs(x float64) string {
@@ -72,30 +91,17 @@ func formatSignal(s signalView) string {
 			}
 		}
 	}
-	fmt.Fprintf(&b, "\n<b>Entry</b>: net credit %.2f (paper fill) • top-of-book %.2f • mid %.2f\n", p.Pos.EntryCredit, c.Credit, p.MidCredit)
-	fmt.Fprintf(&b, "Entry range: credit ≥ %.2f\n", s.EntryMin)
-	fmt.Fprintf(&b, "Size: %d lot × %d = %d qty • width %.0f\n\n", p.Lots, p.LotSize, p.Qty(), p.Width)
-
-	fmt.Fprintf(&b, "<b>Stop-loss</b>: cost to close ≥ %.2f", s.StopCost)
-	if !math.IsNaN(s.PutStop) {
-		fmt.Fprintf(&b, " • or %s 5m close ≤ %.0f", s.Underlying, s.PutStop)
+	if c.Setup.IsLong() {
+		writeLongBody(&b, s)
+	} else {
+		writeSpreadBody(&b, s)
 	}
-	if !math.IsNaN(s.CallStop) {
-		fmt.Fprintf(&b, " • or %s 5m close ≥ %.0f", s.Underlying, s.CallStop)
-	}
-	fmt.Fprintf(&b, " • or setup invalidation\n")
-	fmt.Fprintf(&b, "<b>Target</b>: cost to close ≤ %.2f (%.0f%% of credit) • time exit %s\n\n",
-		s.TargetCost, (1-s.TargetCost/p.Pos.EntryCredit)*100, s.SquareOff)
-
-	fmt.Fprintf(&b, "<b>Max risk</b> (structural, hedge-capped): %s\n", rs(p.MaxLoss))
-	fmt.Fprintf(&b, "Loss at stop (before costs, can slip): ~%s\n", rs(s.StopLoss))
-	fmt.Fprintf(&b, "<b>Expected reward</b> at target: %s gross / %s net\n", rs(s.TargetGross), rs(s.TargetNet))
-	fmt.Fprintf(&b, "Est. round-trip costs: %s\n", rs(s.RoundTrip))
 	fmt.Fprintf(&b, "Greeks (per unit): Δ %+.3f • Θ %+.2f/day • Γ %+.5f • Vega %+.2f\n\n", c.NetDelta, c.NetTheta, c.NetGamma, c.NetVega)
 
-	fmt.Fprintf(&b, "<b>Confidence: %s</b>\n%s\n", s.Conf.Category, notify.Esc(s.Conf.Basis))
+	b.WriteString(formatProbability(s.Prob))
+	fmt.Fprintf(&b, "\n<b>Track record: %s</b>\n%s\n", s.Conf.Category, notify.Esc(s.Conf.Basis))
 	if s.Conf.Category == confidence.Unvalidated {
-		b.WriteString("<i>Not a probability of profit. Paper-traded to collect evidence.</i>\n")
+		b.WriteString("<i>Paper-traded to collect evidence.</i>\n")
 	}
 	fmt.Fprintf(&b, "\n<b>Why</b>:\n• %s\n", notify.Esc(passedNames(s.Regime)))
 	fmt.Fprintf(&b, "\nSignal valid until %s IST\n", s.ValidUntil.In(calendar.IST).Format("15:04"))
@@ -103,9 +109,48 @@ func formatSignal(s signalView) string {
 	return b.String()
 }
 
+func writeLongBody(b *strings.Builder, s signalView) {
+	c, p := s.C, s.P
+	prem := p.Pos.Premium()
+	fmt.Fprintf(b, "\n<b>Entry</b>: premium %.2f (paper fill) • ask %.2f • mid %.2f\n", prem, -c.Credit, -p.MidCredit)
+	fmt.Fprintf(b, "Entry range: premium ≤ %.2f\n", s.EntryMax)
+	fmt.Fprintf(b, "Size: %d lot × %d = %d qty • premium paid %s\n\n", p.Lots, p.LotSize, p.Qty(), rs(prem*float64(p.Qty())))
+	fmt.Fprintf(b, "<b>Stop-loss</b>: option bid ≤ %.2f (−%.0f%%) • or breakout fails (5m close back inside opening range) • or 2 closes against VWAP\n",
+		s.StopValue, (1-s.StopValue/prem)*100)
+	fmt.Fprintf(b, "<b>Target</b>: option bid ≥ %.2f (+%.0f%%) • no follow-through: exit after %dm if bid < %.2f • time exit %s\n\n",
+		s.TargetValue, (s.TargetValue/prem-1)*100, s.TimeStopMin, s.TimeStopValue, s.SquareOff)
+	fmt.Fprintf(b, "<b>Loss at stop</b> (before costs, can gap through): ~%s\n", rs(s.StopLoss))
+	fmt.Fprintf(b, "<b>Max risk</b> (whole premium): %s\n", rs(p.MaxLoss))
+	fmt.Fprintf(b, "<b>Expected reward</b> at target: %s gross / %s net\n", rs(s.TargetGross), rs(s.TargetNet))
+	fmt.Fprintf(b, "Est. round-trip costs: %s\n", rs(s.RoundTrip))
+}
+
+func writeSpreadBody(b *strings.Builder, s signalView) {
+	c, p := s.C, s.P
+	fmt.Fprintf(b, "\n<b>Entry</b>: net credit %.2f (paper fill) • top-of-book %.2f • mid %.2f\n", p.Pos.EntryCredit, c.Credit, p.MidCredit)
+	fmt.Fprintf(b, "Entry range: credit ≥ %.2f\n", s.EntryMin)
+	fmt.Fprintf(b, "Size: %d lot × %d = %d qty • width %.0f\n\n", p.Lots, p.LotSize, p.Qty(), p.Width)
+
+	fmt.Fprintf(b, "<b>Stop-loss</b>: cost to close ≥ %.2f", s.StopCost)
+	if !math.IsNaN(s.PutStop) {
+		fmt.Fprintf(b, " • or %s 5m close ≤ %.0f", s.Underlying, s.PutStop)
+	}
+	if !math.IsNaN(s.CallStop) {
+		fmt.Fprintf(b, " • or %s 5m close ≥ %.0f", s.Underlying, s.CallStop)
+	}
+	b.WriteString(" • or setup invalidation\n")
+	fmt.Fprintf(b, "<b>Target</b>: cost to close ≤ %.2f (%.0f%% of credit) • time exit %s\n\n",
+		s.TargetCost, (1-s.TargetCost/p.Pos.EntryCredit)*100, s.SquareOff)
+
+	fmt.Fprintf(b, "<b>Max risk</b> (structural, hedge-capped): %s\n", rs(p.MaxLoss))
+	fmt.Fprintf(b, "Loss at stop (before costs, can slip): ~%s\n", rs(s.StopLoss))
+	fmt.Fprintf(b, "<b>Expected reward</b> at target: %s gross / %s net\n", rs(s.TargetGross), rs(s.TargetNet))
+	fmt.Fprintf(b, "Est. round-trip costs: %s\n", rs(s.RoundTrip))
+}
+
 var exitEmoji = map[strategy.ExitReason]string{
 	strategy.ExitTarget: "✅", strategy.ExitTime: "⏱", strategy.ExitStopValue: "🔴", strategy.ExitStopSpot: "🔴",
-	strategy.ExitInvalidation: "🟠", strategy.ExitEmergency: "🚨",
+	strategy.ExitInvalidation: "🟠", strategy.ExitEmergency: "🚨", strategy.ExitNoFollow: "⏱",
 }
 
 func formatExit(v exitView) string {
@@ -120,8 +165,15 @@ func formatExit(v exitView) string {
 		}
 		fmt.Fprintf(&b, "<code>%s %s @ %.2f (entry %.2f)</code>\n", exitSide, notify.Esc(l.Opt.Symbol), l.Exit, l.Fill)
 	}
-	fmt.Fprintf(&b, "\nCredit %.2f → debit %.2f (mid %.2f) • qty %d • held %s\n",
-		p.Pos.EntryCredit, v.Debit, v.MidDebit, p.Qty(), v.Now.Sub(p.Pos.OpenedAt).Round(60e9))
+	held := v.Now.Sub(p.Pos.OpenedAt).Round(60e9)
+	if p.Pos.Setup.IsLong() {
+		// For a long option the close "debit" is minus the sale price.
+		fmt.Fprintf(&b, "\nBought %.2f → sold %.2f (mid %.2f) • qty %d • held %s\n",
+			p.Pos.Premium(), -v.Debit, -v.MidDebit, p.Qty(), held)
+	} else {
+		fmt.Fprintf(&b, "\nCredit %.2f → debit %.2f (mid %.2f) • qty %d • held %s\n",
+			p.Pos.EntryCredit, v.Debit, v.MidDebit, p.Qty(), held)
+	}
 	fmt.Fprintf(&b, "Gross %s • Costs %s • <b>Net %s</b>\n", srs(v.Gross), rs(v.Costs), srs(v.Net))
 	fmt.Fprintf(&b, "Net vs max risk: %.0f%%\n\n", v.Net/p.MaxLoss*100)
 	fmt.Fprintf(&b, "Day %s • Week %s • Month %s\n", srs(v.DayPnL), srs(v.WeekPnL), srs(v.MonthPnL))
@@ -132,7 +184,7 @@ func formatExit(v exitView) string {
 
 func formatReport(r reportView) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "📊 <b>Daily report — %s</b>\n", r.Date.In(calendar.IST).Format("Mon 02 Jan 2006"))
+	fmt.Fprintf(&b, "📊 <b>%s daily report — %s</b>\n", notify.Esc(r.Underlying), r.Date.In(calendar.IST).Format("Mon 02 Jan 2006"))
 	fmt.Fprintf(&b, "Expiry traded: %s (DTE %d)\n\n", r.Expiry.In(calendar.IST).Format("02 Jan"), r.DTE)
 	if len(r.Trades) == 0 {
 		b.WriteString("Trades: <b>none</b> (NO TRADE day)\n")
@@ -144,7 +196,7 @@ func formatReport(r reportView) string {
 		}
 		fmt.Fprintf(&b, "#%d %s %s → %s\n", t.ID, t.Setup, t.OpenedAt.In(calendar.IST).Format("15:04"), res)
 	}
-	fmt.Fprintf(&b, "\nDay %s • Week %s • Month %s\n", srs(r.DayPnL), srs(r.WeekPnL), srs(r.MonthPnL))
+	fmt.Fprintf(&b, "\nAll indices — Day %s • Week %s • Month %s\n", srs(r.DayPnL), srs(r.WeekPnL), srs(r.MonthPnL))
 	fmt.Fprintf(&b, "Paper equity %s (start %s) • Drawdown %s\n\n", rs(r.Equity), rs(r.Capital), rs(r.Drawdown))
 	fmt.Fprintf(&b, "Evaluations: %d • Signals: %d\n", r.Stats.Evaluations, r.Stats.Signals)
 	if len(r.Stats.Rejections) > 0 {
@@ -177,6 +229,7 @@ func deref(s *string) string {
 }
 
 type readyView struct {
+	Underlying                string
 	Now                       time.Time
 	Mode                      string
 	Expiry                    time.Time
@@ -194,9 +247,9 @@ type readyView struct {
 
 func formatReady(v readyView) string {
 	var b strings.Builder
-	title := "☀️ <b>Algo ready</b>"
+	title := "☀️ <b>" + notify.Esc(v.Underlying) + " ready</b>"
 	if !v.Now.Before(v.SessionOpen) {
-		title = "🔄 <b>Algo ready (started mid-session)</b>"
+		title = "🔄 <b>" + notify.Esc(v.Underlying) + " ready (started mid-session)</b>"
 	}
 	fmt.Fprintf(&b, "%s — %s\n", title, v.Now.In(calendar.IST).Format("Mon 02 Jan 15:04"))
 	fmt.Fprintf(&b, "Mode: %s • live data connected\n", notify.Esc(v.Mode))

@@ -13,10 +13,19 @@ database:
   name: algo
 
 market:
-  underlying: NIFTY            # NFO option/future "name" in the instruments dump
-  index_symbol: NIFTY 50       # NSE INDICES tradingsymbol for spot
+  # Indices traded. Each runs its own decisions; risk limits and capital are
+  # shared (see risk:). Optional per-index overrides: widths, min_volume_lots,
+  # min_oi_lots, buy_delta_min, buy_delta_max.
+  underlyings:
+    - name: NIFTY                # NFO option/future "name" in the instruments dump
+      index_symbol: NIFTY 50     # NSE INDICES tradingsymbol for spot
+    - name: BANKNIFTY            # monthly expiry only (no weekly since Nov 2024)
+      index_symbol: NIFTY BANK
+      widths: [100, 200, 300]    # strike step is 100
+      buy_delta_min: 0.30        # ATM monthly premium x lot is above the premium cap;
+      buy_delta_max: 0.45        # buy slightly OTM instead
   vix_symbol: INDIA VIX
-  strikes_around_atm: 15       # subscribe ATM +/- this many strikes, CE and PE
+  strikes_around_atm: 15       # subscribe ATM +/- this many strikes, CE and PE, per index
   risk_free_rate: 0.065        # for IV/Greeks (Black-Scholes, q=0)
   holidays_file: config/market-holidays.json
   events_file: config/events.yaml
@@ -37,7 +46,7 @@ filters:
   vix_max_rise_pct: 8          # vs the 09:20 VIX value
   gap_max_pct: 1.0             # gap > this and not back in prev-day range by 09:45 => no trade today
   min_dte: 1                   # trading sessions to expiry (expiry day = 0)
-  max_dte: 4
+  max_dte: 30                  # any expiry (weekly or monthly); the nearest non-expiry-day one is traded
   allow_expiry_day: false      # 0DTE disabled until separately validated
 
 regime:
@@ -78,6 +87,11 @@ exits:
   target_capture_pct: 0.50     # exit when cost to close <= (1 - this) x credit
   spot_stop_em_fraction: 0.25  # 5m close beyond short strike -/+ this x EM
   invalidation_closes: 2       # consecutive 5m closes on wrong side of VWAP / outside OR
+  # Long options (option buying), as fractions of the entry premium:
+  long_stop_pct: 0.30          # exit when option bid <= 70% of entry premium
+  long_target_pct: 0.60        # exit when option bid >= 160% of entry premium (2:1 vs the stop)
+  long_time_stop_min: 45       # after this long, exit if the option isn't up...
+  long_time_stop_min_gain_pct: 0.10  # ...at least 10% (no follow-through; theta is working against us)
 
 risk:
   risk_per_trade_pct: 1.0      # structural max loss per trade, % of capital
@@ -88,7 +102,8 @@ risk:
   max_drawdown_pct: 10.0       # from equity peak -> manual halt
   max_losses_per_day: 2
   max_consecutive_losses: 4    # -> manual halt
-  max_trades_per_day: 2
+  max_trades_per_day: 2        # per index
+  max_open_positions: 2        # across all indices, never more than 1 per index (1 = one at a time overall)
   reentry_cooldown_min: 30
   vix_spike_halt_pct: 10       # intraday VIX rise vs 09:20 -> no new entries today
   spot_move_halt_pct: 1.2      # NIFTY move within window -> no new entries today
@@ -111,6 +126,23 @@ costs:
 paper:
   slippage_ticks: 1            # extra ticks against us beyond walking the order book
   trade_unvalidated: true      # paper-trade setups with no validated stats yet (testing phase)
+
+# Option buying (LONG_CALL / LONG_PUT): only on a trend day whose opening-range
+# breakout is fresh. Older, established trends are left to the credit spreads.
+# If the buy can't be selected/sized/filled, the engine falls back to the spread.
+buy:
+  enabled: true
+  max_breakout_age_min: 15     # breakout candle closed within the last 15 minutes
+  rsi_min: 60                  # calls: RSI(5m) >= 60; puts: <= 40 (upper bound comes from the trend check)
+  min_dte: 2                   # no buying in the last sessions before expiry (theta)
+  last_entry: "13:00"          # buys need time to work
+  delta_min: 0.40              # near-ATM option
+  delta_max: 0.60
+  max_premium_pct_capital: 3   # total premium paid <= 3% of capital (gap risk past the stop)
+
+# Monte Carlo probability shown on every signal (model estimate, not track record).
+probability:
+  paths: 2000
 
 confidence:
   min_trades: 60

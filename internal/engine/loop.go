@@ -32,7 +32,7 @@ func (e *Engine) sendReady(ctx context.Context, d *day, now time.Time) {
 		open = 1
 	}
 	e.tg.Ops(ctx, formatReady(readyView{
-		Now: now, Mode: e.cfg.Mode, Expiry: d.expiry, DTE: d.dte, IsExpiryDay: d.isExpiry,
+		Underlying: d.u.Name, Now: now, Mode: e.cfg.Mode, Expiry: d.expiry, DTE: d.dte, IsExpiryDay: d.isExpiry,
 		Lot: d.uni.Future.LotSize, PrevClose: d.ctx.PrevClose, DailyATR: d.ctx.DailyATR,
 		Halt: e.risk.Halt, DayPnL: e.risk.DayPnL(now), WeekPnL: e.risk.WeekPnL(now), MonthPnL: e.risk.MonthPnL(now),
 		Equity: e.risk.Equity(), OpenPositions: open,
@@ -40,71 +40,94 @@ func (e *Engine) sendReady(ctx context.Context, d *day, now time.Time) {
 	}))
 }
 
-func (e *Engine) loop(ctx context.Context, d *day) error {
+// loop runs every index of the session in this one goroutine: ticks are
+// routed to the indices that subscribed to them, and the 1-second clock steps
+// each index in turn. It returns after every index has sent its daily report.
+func (e *Engine) loop(ctx context.Context, ss *session) error {
 	sec := time.NewTicker(time.Second)
 	defer sec.Stop()
-	lastRecord := time.Time{}
-	s := e.cfg.Session
 	for {
 		select {
 		case <-ctx.Done():
 			return context.Canceled
-		case st := <-d.stream.Status:
+		case st := <-ss.stream.Status:
 			e.log.Info("ticker", "status", st)
-			if st == "connected" && !d.readySent {
-				d.readySent = true
-				e.sendReady(ctx, d, time.Now().In(calendar.IST))
+			if st == "connected" {
+				for _, d := range ss.days {
+					if !d.readySent {
+						d.readySent = true
+						e.sendReady(ctx, d, time.Now().In(calendar.IST))
+					}
+				}
 			}
-		case tk := <-d.stream.C:
-			e.onTick(d, tk)
+		case tk := <-ss.stream.C:
+			for _, d := range ss.days {
+				if d.subs[tk.InstrumentToken] { // INDIA VIX goes to every index
+					e.onTick(d, tk)
+				}
+			}
 		case now := <-sec.C:
 			now = now.In(calendar.IST)
-			d.spot1.Flush(now, candleGrace)
-			d.fut1.Flush(now, candleGrace)
-			inSession := !now.Before(s.Open.On(now)) && now.Before(s.Close.On(now))
-
-			// Startup watchdog: pre-market there are no health checks, so
-			// say so loudly if the feed hasn't connected 2 minutes after start.
-			if !d.readySent && !d.readyAlerted && now.Sub(d.preparedAt) >= readyTimeout {
-				d.readyAlerted = true
-				e.log.Warn("live feed not connected after startup", "waited", readyTimeout)
-				e.st.Event(ctx, "WARN", "not_ready", "live feed not connected after startup", nil)
-				e.tg.Ops(ctx, "⚠️ <b>Algo NOT ready</b>: live data feed not connected "+readyTimeout.String()+" after startup. No entries until it connects; a ✅ ready message follows if it recovers.")
-			}
-			if inSession {
-				e.checkHealth(ctx, d, now)
-				e.checkVolatilityHalt(ctx, d, now)
-			}
-			if d.vix0920 == 0 && d.vix > 0 && strategy.MinuteOfDay(now) >= 9*60+21 {
-				d.vix0920 = d.vix
-			}
-			if d.pos != nil {
-				e.manage(ctx, d, now)
-			}
-			// New completed 5-minute candle?
-			if ct := d.spot1.CompletedThrough(); !ct.IsZero() && ct.Truncate(5*time.Minute).After(d.lastFive) {
-				d.lastFive = ct.Truncate(5 * time.Minute)
-				if ct.Equal(d.lastFive) { // exactly on a 5m boundary
-					e.onFiveMinute(ctx, d, now)
+			done := true
+			for _, d := range ss.days {
+				if !d.reported {
+					e.step(ctx, d, now)
 				}
+				done = done && d.reported
 			}
-			if inSession && now.Sub(lastRecord) >= time.Minute {
-				lastRecord = now
-				e.recordQuotes(ctx, d, now)
-				e.maybeRecenter(d)
-			}
-			if !d.squaredOff && !now.Before(s.SquareOff.On(now)) {
-				d.squaredOff = true
-				if d.pos != nil {
-					e.manage(ctx, d, now) // time exit fires
-				}
-			}
-			if !d.reported && !now.Before(s.DailyReport.On(now)) {
-				d.reported = true
-				e.dailyReport(ctx, d, now)
+			if done {
 				return nil
 			}
 		}
+	}
+}
+
+// step advances one index by one second.
+func (e *Engine) step(ctx context.Context, d *day, now time.Time) {
+	s := e.cfg.Session
+	d.spot1.Flush(now, candleGrace)
+	d.fut1.Flush(now, candleGrace)
+	inSession := !now.Before(s.Open.On(now)) && now.Before(s.Close.On(now))
+
+	// Startup watchdog: pre-market there are no health checks, so
+	// say so loudly if the feed hasn't connected 2 minutes after start.
+	if !d.readySent && !d.readyAlerted && now.Sub(d.preparedAt) >= readyTimeout {
+		d.readyAlerted = true
+		e.log.Warn("live feed not connected after startup", "u", d.u.Name, "waited", readyTimeout)
+		e.st.Event(ctx, "WARN", "not_ready", d.u.Name+": live feed not connected after startup", nil)
+		e.tg.Ops(ctx, "⚠️ <b>"+notify.Esc(d.u.Name)+" NOT ready</b>: live data feed not connected "+readyTimeout.String()+" after startup. No entries until it connects; a ✅ ready message follows if it recovers.")
+	}
+	if inSession {
+		e.checkHealth(ctx, d, now)
+		e.checkVolatilityHalt(ctx, d, now)
+	}
+	if d.vix0920 == 0 && d.vix > 0 && strategy.MinuteOfDay(now) >= 9*60+21 {
+		d.vix0920 = d.vix
+	}
+	if d.pos != nil {
+		e.manage(ctx, d, now)
+	}
+	// New completed 5-minute candle?
+	if ct := d.spot1.CompletedThrough(); !ct.IsZero() && ct.Truncate(5*time.Minute).After(d.lastFive) {
+		d.lastFive = ct.Truncate(5 * time.Minute)
+		if ct.Equal(d.lastFive) { // exactly on a 5m boundary
+			e.onFiveMinute(ctx, d, now)
+		}
+	}
+	if inSession && now.Sub(d.lastRecord) >= time.Minute {
+		d.lastRecord = now
+		e.recordQuotes(ctx, d, now)
+		e.maybeRecenter(d)
+	}
+	if !d.squaredOff && !now.Before(s.SquareOff.On(now)) {
+		d.squaredOff = true
+		if d.pos != nil {
+			e.manage(ctx, d, now) // time exit fires
+		}
+	}
+	if !d.reported && !now.Before(s.DailyReport.On(now)) {
+		d.reported = true
+		e.dailyReport(ctx, d, now)
 	}
 }
 
@@ -153,13 +176,41 @@ func (e *Engine) resubscribe(d *day, center float64) {
 	for _, t := range toks {
 		d.subs[t] = true
 	}
-	d.stream.SetTokens(toks)
+	// One stream for all indices: subscribe to the union.
+	union := map[uint32]bool{}
+	var all []uint32
+	for _, x := range d.sess.days {
+		for t := range x.subs {
+			if !union[t] {
+				union[t] = true
+				all = append(all, t)
+			}
+		}
+	}
+	if len(d.sess.days) == 0 || !containsDay(d.sess.days, d) { // during preparation
+		for t := range d.subs {
+			if !union[t] {
+				union[t] = true
+				all = append(all, t)
+			}
+		}
+	}
+	d.stream.SetTokens(all)
+}
+
+func containsDay(ds []*day, d *day) bool {
+	for _, x := range ds {
+		if x == d {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) maybeRecenter(d *day) {
 	sp := e.spot(d)
 	if math.Abs(sp-d.center) > 5*d.uni.StrikeStep {
-		e.log.Info("recentering chain", "from", d.center, "to", sp)
+		e.log.Info("recentering chain", "u", d.u.Name, "from", d.center, "to", sp)
 		e.resubscribe(d, sp)
 	}
 }
@@ -181,9 +232,9 @@ func (e *Engine) checkHealth(ctx context.Context, d *day, now time.Time) {
 	case !d.stream.Connected():
 		why = "websocket disconnected"
 	case warm && age(d.uni.IndexToken) > r.StaleIndexSec:
-		why = fmt.Sprintf("NIFTY index tick stale %.0fs", age(d.uni.IndexToken))
+		why = fmt.Sprintf("%s index tick stale %.0fs", d.u.Name, age(d.uni.IndexToken))
 	case warm && age(d.uni.Future.Token) > 2*r.StaleIndexSec:
-		why = fmt.Sprintf("NIFTY futures tick stale %.0fs", age(d.uni.Future.Token))
+		why = fmt.Sprintf("%s futures tick stale %.0fs", d.u.Name, age(d.uni.Future.Token))
 	case warm && age(d.uni.VIXToken) > r.StaleVIXSec:
 		why = fmt.Sprintf("INDIA VIX tick stale %.0fs", age(d.uni.VIXToken))
 	case d.stream.Dropped.Load() > d.dropped:
@@ -199,22 +250,22 @@ func (e *Engine) checkHealth(ctx context.Context, d *day, now time.Time) {
 		if d.healthy {
 			d.healthy, d.unhealthyAt = false, now
 			d.incidents++
-			e.log.Warn("data unhealthy", "why", why)
+			e.log.Warn("data unhealthy", "u", d.u.Name, "why", why)
 			e.st.Event(ctx, "WARN", "data_unhealthy", why, nil)
 		}
 		d.healthWhy = why
 		if !d.alerted && now.Sub(d.unhealthyAt) >= 10*time.Second {
 			d.alerted = true
-			e.tg.Ops(ctx, "⚠️ <b>Data unhealthy</b> for "+now.Sub(d.unhealthyAt).Round(time.Second).String()+": "+notify.Esc(why)+" — no new entries.")
+			e.tg.Ops(ctx, "⚠️ <b>"+notify.Esc(d.u.Name)+" data unhealthy</b> for "+now.Sub(d.unhealthyAt).Round(time.Second).String()+": "+notify.Esc(why)+" — no new entries.")
 		}
 		return
 	}
 	if !d.healthy {
 		down := now.Sub(d.unhealthyAt).Round(time.Second).String()
-		e.log.Info("data healthy again", "after", down)
+		e.log.Info("data healthy again", "u", d.u.Name, "after", down)
 		e.st.Event(ctx, "INFO", "data_healthy", "recovered after "+down, nil)
 		if d.alerted {
-			e.tg.Ops(ctx, "✅ Data feed healthy again (was down "+down+").")
+			e.tg.Ops(ctx, "✅ "+notify.Esc(d.u.Name)+" data feed healthy again (was down "+down+").")
 		}
 	}
 	d.healthy, d.healthWhy, d.alerted = true, "", false
@@ -236,7 +287,7 @@ func (e *Engine) checkVolatilityHalt(ctx context.Context, d *day, now time.Time)
 		for i := len(cs) - 1; i >= 0 && !cs[i].Start.Before(cut); i-- {
 			for _, px := range []float64{cs[i].High, cs[i].Low} {
 				if mv := math.Abs(sp/px-1) * 100; mv > r.SpotMoveHaltPct {
-					reason = fmt.Sprintf("NIFTY moved %.2f%% within %d min", mv, r.SpotMoveWindowMin)
+					reason = fmt.Sprintf("%s moved %.2f%% within %d min", d.u.Name, mv, r.SpotMoveWindowMin)
 				}
 			}
 			if reason != "" {
@@ -259,6 +310,13 @@ func (e *Engine) yearsToExpiry(exp, now time.Time) float64 {
 }
 
 func (e *Engine) chain(d *day, now time.Time) []strategy.ChainQuote {
+	c, _ := e.chainWithForward(d, now)
+	return c
+}
+
+// chainWithForward also returns S_eff, the discounted parity-implied forward
+// the Greeks were computed from.
+func (e *Engine) chainWithForward(d *day, now time.Time) ([]strategy.ChainQuote, float64) {
 	spot := e.spot(d)
 	t := e.yearsToExpiry(d.expiry, now)
 	r := e.cfg.Market.RiskFreeRate
@@ -287,7 +345,7 @@ func (e *Engine) chain(d *day, now time.Time) []strategy.ChainQuote {
 		}
 		out = append(out, strategy.ChainQuote{Opt: o, Q: q, Greeks: g})
 	}
-	return out
+	return out, sEff
 }
 
 // parityPairs collects call/put mids per strike for the traded expiry.
@@ -319,7 +377,7 @@ func (e *Engine) recordQuotes(ctx context.Context, d *day, now time.Time) {
 	ts := now.Truncate(time.Minute)
 	for _, c := range e.chain(d, now) {
 		rows = append(rows, store.QuoteRow{
-			TS: ts, Token: c.Opt.Token, Symbol: c.Opt.Symbol, Expiry: calendar.Midnight(c.Opt.Expiry), Strike: c.Opt.Strike, Type: string(c.Opt.Type),
+			Underlying: d.u.Name, TS: ts, Token: c.Opt.Token, Symbol: c.Opt.Symbol, Expiry: calendar.Midnight(c.Opt.Expiry), Strike: c.Opt.Strike, Type: string(c.Opt.Type),
 			Spot: spot, Bid: c.Q.Bid(), Ask: c.Q.Ask(), BidQty: c.Q.BidQty(), AskQty: c.Q.AskQty(), LTP: c.Q.LTP, Vol: c.Q.Volume, OI: c.Q.OI,
 			IV: c.Greeks.IV, Delta: c.Greeks.Delta,
 		})

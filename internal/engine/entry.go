@@ -12,6 +12,7 @@ import (
 	"github.com/revanthg/algo-options/internal/confidence"
 	"github.com/revanthg/algo-options/internal/costs"
 	"github.com/revanthg/algo-options/internal/paper"
+	"github.com/revanthg/algo-options/internal/prob"
 	"github.com/revanthg/algo-options/internal/store"
 	"github.com/revanthg/algo-options/internal/strategy"
 )
@@ -20,9 +21,18 @@ type evalRecord struct {
 	Regime  strategy.Regime                      `json:"regime"`
 	Gates   []strategy.Check                     `json:"gates"`
 	Regimes map[strategy.Regime][]strategy.Check `json:"regimes,omitempty"`
-	Select  []strategy.Check                     `json:"select,omitempty"`
-	Conf    *confidence.Result                   `json:"confidence,omitempty"`
+	Buy     []strategy.Check                     `json:"buy,omitempty"`   // option-buying extra checks (trend days)
+	Plans   []planRecord                         `json:"plans,omitempty"` // each setup tried, in order
 	Derived *strategy.Derived                    `json:"derived,omitempty"`
+}
+
+// planRecord is one attempted setup: why it was or wasn't traded.
+type planRecord struct {
+	Setup  strategy.Setup     `json:"setup"`
+	Result string             `json:"result"` // SIGNAL or the NO_TRADE reason
+	Select []strategy.Check   `json:"select,omitempty"`
+	Conf   *confidence.Result `json:"confidence,omitempty"`
+	Prob   *prob.Result       `json:"probability,omitempty"`
 }
 
 func (e *Engine) onFiveMinute(ctx context.Context, d *day, now time.Time) {
@@ -33,10 +43,10 @@ func (e *Engine) onFiveMinute(ctx context.Context, d *day, now time.Time) {
 		return
 	}
 	rec, decision, reason := e.evaluate(ctx, d, now)
-	if err := e.st.SaveEvaluation(ctx, now, string(rec.Regime), decision, reason, e.spot(d), d.vix, rec); err != nil {
-		e.log.Warn("save evaluation", "err", err)
+	if err := e.st.SaveEvaluation(ctx, d.u.Name, now, string(rec.Regime), decision, reason, e.spot(d), d.vix, rec); err != nil {
+		e.log.Warn("save evaluation", "u", d.u.Name, "err", err)
 	}
-	e.log.Info("evaluation", "decision", decision, "regime", rec.Regime, "reason", reason)
+	e.log.Info("evaluation", "u", d.u.Name, "decision", decision, "regime", rec.Regime, "reason", reason)
 }
 
 func firstFail(cs []strategy.Check) string {
@@ -63,9 +73,9 @@ func (e *Engine) evaluate(ctx context.Context, d *day, now time.Time) (evalRecor
 	rec.Regime, rec.Regimes = regime, regChecks
 	setup, ok := strategy.SetupFor(regime)
 	if ok {
-		gates = append(gates, e.risk.CanOpen(now, setup, boolInt(d.pos != nil))...)
+		gates = append(gates, e.risk.CanOpen(now, d.u.Name, setup, boolInt(d.pos != nil), d.sess.openPositions())...)
 	} else {
-		gates = append(gates, e.risk.CanOpen(now, strategy.BullPut, boolInt(d.pos != nil))...)
+		gates = append(gates, e.risk.CanOpen(now, d.u.Name, strategy.BullPut, boolInt(d.pos != nil), d.sess.openPositions())...)
 	}
 	rec.Gates = gates
 	if f := firstFail(gates); f != "" {
@@ -75,64 +85,108 @@ func (e *Engine) evaluate(ctx context.Context, d *day, now time.Time) (evalRecor
 		return rec, "NO_TRADE", "regime:none"
 	}
 
-	chain := e.chain(d, now)
+	// On a trend day with a fresh breakout, try buying the option first;
+	// otherwise (or if the buy can't be done) sell the credit spread.
+	plans := []strategy.Setup{setup}
+	if long, isTrend := strategy.LongSetupFor(regime); isTrend && d.buy.Enabled {
+		rec.Buy = strategy.BuyChecks(snap, der, d.buy, regime == strategy.TrendUp, d.dte)
+		rec.Buy = append(rec.Buy, e.risk.CanOpen(now, d.u.Name, long, boolInt(d.pos != nil), d.sess.openPositions())...)
+		if strategy.AllPass(rec.Buy) {
+			plans = []strategy.Setup{long, setup}
+		}
+	}
+	reason := ""
+	for _, plan := range plans {
+		pr := e.tryPlan(ctx, d, now, plan, snap, der, gates, regChecks[regime])
+		rec.Plans = append(rec.Plans, pr)
+		if pr.Result == "SIGNAL" {
+			return rec, "SIGNAL", string(plan)
+		}
+		if reason != "" {
+			reason += "; "
+		}
+		reason += strings.ToLower(string(plan)) + ":" + pr.Result
+	}
+	return rec, "NO_TRADE", reason
+}
+
+// tryPlan selects strikes, sizes, rates confidence, estimates probability
+// and paper-fills one setup.
+func (e *Engine) tryPlan(ctx context.Context, d *day, now time.Time, setup strategy.Setup, snap strategy.Snapshot,
+	der strategy.Derived, gates, regime []strategy.Check) planRecord {
+	pr := planRecord{Setup: setup}
+	chain, sEff := e.chainWithForward(d, now)
 	spot := snap.Spot
 	atmIV := strategy.ATMIV(chain, spot)
 	if math.IsNaN(atmIV) {
-		return rec, "NO_TRADE", "atm_iv_unavailable"
+		pr.Result = "atm_iv_unavailable"
+		return pr
 	}
 	minsLeft := e.cfg.Session.Close.On(now).Sub(now).Minutes()
 	em := strategy.ExpectedMove(spot, atmIV, minsLeft)
-	basis := snap.FutLTP - spot
-	spotVWAP := snap.FutVWAP - basis
-	buf := e.cfg.Strikes.LevelATRBuffer * der.ATR5
-	lv := strategy.Levels{PutMax: math.Inf(-1), CallMin: math.Inf(1)}
-	switch setup {
-	case strategy.BullPut:
-		lv.PutMax = math.Min(spotVWAP-buf, der.DayLow)
-	case strategy.BearCall:
-		lv.CallMin = math.Max(spotVWAP+buf, der.DayHigh)
-	case strategy.IronCondor:
-		lv.PutMax = math.Min(der.DayLow, der.ORLow)
-		lv.CallMin = math.Max(der.DayHigh, der.ORHigh)
-	}
 	budget := e.risk.RiskBudget()
-	cand, sel := strategy.Select(strategy.SelectInput{
-		Setup: setup, Chain: chain, Spot: spot, EM: em, ATMIV: atmIV, Levels: lv, Now: now,
-		Expiry: d.expiry, DTE: d.dte, RiskBudget: budget,
-	}, e.cfg.Strikes)
-	rec.Select = sel
-	if cand == nil {
-		return rec, "NO_TRADE", "select:" + firstFail(sel)
+	in := strategy.SelectInput{Setup: setup, Chain: chain, Spot: spot, EM: em, ATMIV: atmIV, Now: now,
+		Expiry: d.expiry, DTE: d.dte, RiskBudget: budget}
+
+	var cand *strategy.Candidate
+	if setup.IsLong() {
+		cand, pr.Select = strategy.SelectLong(strategy.LongInput{SelectInput: in, StopPct: e.cfg.Exits.LongStopPct,
+			PremiumCap: e.cfg.Capital * d.buy.MaxPremiumPctCapital / 100}, d.buy, d.strikes)
+	} else {
+		basis := snap.FutLTP - spot
+		spotVWAP := snap.FutVWAP - basis
+		buf := d.strikes.LevelATRBuffer * der.ATR5
+		in.Levels = strategy.Levels{PutMax: math.Inf(-1), CallMin: math.Inf(1)}
+		switch setup {
+		case strategy.BullPut:
+			in.Levels.PutMax = math.Min(spotVWAP-buf, der.DayLow)
+		case strategy.BearCall:
+			in.Levels.CallMin = math.Max(spotVWAP+buf, der.DayHigh)
+		case strategy.IronCondor:
+			in.Levels.PutMax = math.Min(der.DayLow, der.ORLow)
+			in.Levels.CallMin = math.Max(der.DayHigh, der.ORHigh)
+		}
+		cand, pr.Select = strategy.Select(in, d.strikes)
 	}
-	if ml := e.risk.MaxLotsByMargin(cand.MaxLossPerUnit * float64(cand.LotSize)); ml < cand.Lots {
-		cand.Lots = ml
-		if ml < 1 {
-			return rec, "NO_TRADE", "risk:margin_cap"
+	if cand == nil {
+		pr.Result = "select:" + firstFail(pr.Select)
+		return pr
+	}
+	if !setup.IsLong() { // a long option's margin is its premium, already capped
+		if ml := e.risk.MaxLotsByMargin(cand.MaxLossPerUnit * float64(cand.LotSize)); ml < cand.Lots {
+			cand.Lots = ml
+			if ml < 1 {
+				pr.Result = "risk:margin_cap"
+				return pr
+			}
 		}
 	}
 
-	bucket := confidence.Bucket(string(setup), d.dte, d.vix, now)
+	bucket := confidence.Bucket(d.u.Name, string(setup), d.dte, d.vix, now)
 	outs, err := e.st.Outcomes(ctx, bucket)
 	if err != nil {
-		return rec, "NO_TRADE", "confidence:db_error"
+		pr.Result = "confidence:db_error"
+		return pr
 	}
 	pnls := make([]float64, len(outs))
 	for i, o := range outs {
 		pnls[i] = o.NetPnL
 	}
 	conf := confidence.Evaluate(bucket, pnls, e.cfg.Confidence)
-	rec.Conf = &conf
+	pr.Conf = &conf
 	actionable := conf.Category == confidence.High ||
 		(conf.Category == confidence.Unvalidated && e.cfg.Paper.TradeUnvalidated)
 	if !actionable {
-		return rec, "NO_TRADE", "confidence:" + string(conf.Category)
+		pr.Result = "confidence:" + string(conf.Category)
+		return pr
 	}
 
-	if err := e.openPaper(ctx, d, now, cand, conf, gates, regChecks[regime], der, budget); err != nil {
-		return rec, "NO_TRADE", "fill:" + err.Error()
+	if err := e.openPaper(ctx, d, now, cand, conf, gates, regime, der, budget, spot, sEff, atmIV, &pr); err != nil {
+		pr.Result = "fill:" + err.Error()
+		return pr
 	}
-	return rec, "SIGNAL", string(setup)
+	pr.Result = "SIGNAL"
+	return pr
 }
 
 func boolInt(b bool) int {
@@ -143,19 +197,31 @@ func boolInt(b bool) int {
 }
 
 func (e *Engine) openPaper(ctx context.Context, d *day, now time.Time, c *strategy.Candidate, conf confidence.Result,
-	gates, regime []strategy.Check, der strategy.Derived, budget float64) error {
+	gates, regime []strategy.Check, der strategy.Derived, budget, spot, sEff, atmIV float64, pr *planRecord) error {
 	qty := c.Qty()
 	res, err := paper.Open(c.Legs, d.quotes, qty, e.cfg.Paper.SlippageTicks, e.costFn)
 	if err != nil {
 		return err
 	}
-	slipPct := (c.Credit - res.Credit) / c.Credit * 100
+	// Slippage vs top of book, as a share of the premium (credit or debit).
+	slipPct := (c.Credit - res.Credit) / math.Abs(c.Credit) * 100
 	if slipPct > e.cfg.Risk.MaxSlippagePctCredit {
-		return fmt.Errorf("simulated slippage %.1f%% of credit > %.1f%%", slipPct, e.cfg.Risk.MaxSlippagePctCredit)
+		return fmt.Errorf("simulated slippage %.1f%% of premium > %.1f%%", slipPct, e.cfg.Risk.MaxSlippagePctCredit)
 	}
-	maxLoss := (c.Width - res.Credit) * float64(qty)
-	if res.Credit <= 0 || maxLoss > budget*1.02 {
-		return fmt.Errorf("post-fill max loss ₹%.0f exceeds budget ₹%.0f", maxLoss, budget)
+	var maxLoss float64
+	if c.Setup.IsLong() {
+		premium := -res.Credit
+		maxLoss = premium * float64(qty) // structural: the whole premium
+		atStop := premium * e.cfg.Exits.LongStopPct * float64(qty)
+		cap := e.cfg.Capital * d.buy.MaxPremiumPctCapital / 100
+		if premium <= 0 || atStop > budget*1.02 || maxLoss > cap*1.02 {
+			return fmt.Errorf("post-fill loss at stop ₹%.0f (budget ₹%.0f) or premium ₹%.0f (cap ₹%.0f) too large", atStop, budget, maxLoss, cap)
+		}
+	} else {
+		maxLoss = (c.Width - res.Credit) * float64(qty)
+		if res.Credit <= 0 || maxLoss > budget*1.02 {
+			return fmt.Errorf("post-fill max loss ₹%.0f exceeds budget ₹%.0f", maxLoss, budget)
+		}
 	}
 
 	pos := strategy.OpenPosition{
@@ -165,12 +231,20 @@ func (e *Engine) openPaper(ctx context.Context, d *day, now time.Time, c *strate
 	lp := &livePos{Pos: pos, Lots: c.Lots, LotSize: c.LotSize, EntryCosts: res.Costs.Total, MaxLoss: maxLoss,
 		MidCredit: res.Mid, Bucket: conf.Bucket, Expiry: c.Expiry, Width: c.Width}
 
-	exitCosts := costs.Orders(e.cfg.Costs, exitFills(res.Legs, qty, pos.TargetCost(e.cfg.Exits)))
+	var exitCosts costs.Breakdown
+	if c.Setup.IsLong() {
+		exitCosts = costs.Orders(e.cfg.Costs, []costs.Fill{{Side: costs.Sell, Price: pos.LongTargetValue(e.cfg.Exits), Qty: qty}})
+	} else {
+		exitCosts = costs.Orders(e.cfg.Costs, exitFills(res.Legs, qty, pos.TargetCost(e.cfg.Exits)))
+	}
+	pb := e.probability(d, now, pos, spot, sEff, atmIV, (res.Costs.Total+exitCosts.Total)/float64(qty))
+	pr.Prob = &pb
 	sig := e.signalView(d, now, c, lp, conf, gates, regime, exitCosts.Total)
+	sig.Prob = pb
 
 	sigID, err := e.st.InsertSignal(ctx, store.SignalRow{
-		TS: now, Setup: string(c.Setup), Bucket: conf.Bucket, Expiry: calendar.Midnight(c.Expiry),
-		Candidate: c, Confidence: conf, Conditions: map[string]any{"gates": gates, "regime": regime},
+		Underlying: d.u.Name, TS: now, Setup: string(c.Setup), Bucket: conf.Bucket, Expiry: calendar.Midnight(c.Expiry),
+		Candidate: c, Confidence: conf, Conditions: map[string]any{"gates": gates, "regime": regime, "probability": pb},
 		ValidUntil: sig.ValidUntil, Status: "PAPER_OPENED",
 	})
 	if err != nil {
@@ -180,7 +254,7 @@ func (e *Engine) openPaper(ctx context.Context, d *day, now time.Time, c *strate
 	state, _ := json.Marshal(lp)
 	legs, _ := json.Marshal(res.Legs)
 	id, err := e.st.InsertTrade(ctx, store.Trade{
-		SignalID: sigID, Setup: string(c.Setup), Bucket: conf.Bucket, Expiry: calendar.Midnight(c.Expiry),
+		Underlying: d.u.Name, SignalID: sigID, Setup: string(c.Setup), Bucket: conf.Bucket, Expiry: calendar.Midnight(c.Expiry),
 		Lots: c.Lots, LotSize: c.LotSize, Legs: legs, OpenedAt: now, EntryCredit: res.Credit, MidCredit: res.Mid,
 		MaxLoss: maxLoss, State: state,
 	})
@@ -189,11 +263,11 @@ func (e *Engine) openPaper(ctx context.Context, d *day, now time.Time, c *strate
 	}
 	lp.TradeID = id
 	d.pos = lp
-	e.risk.OnOpened()
+	e.risk.OnOpened(d.u.Name)
 	e.resubscribe(d, d.center) // keep legs subscribed even if chain recenters
 	sig.TradeID = id
 	e.tg.Channel(ctx, formatSignal(sig))
-	e.log.Info("paper position opened", "trade", id, "setup", c.Setup, "credit", res.Credit, "lots", c.Lots)
+	e.log.Info("paper position opened", "u", d.u.Name, "trade", id, "setup", c.Setup, "credit", res.Credit, "lots", c.Lots)
 	return nil
 }
 
@@ -233,6 +307,12 @@ type signalView struct {
 	VIX         float64
 	EntryMin    float64
 	SquareOff   string
+	Prob        prob.Result
+
+	// Long options (bid thresholds per unit).
+	StopValue, TargetValue, TimeStopValue float64
+	TimeStopMin                           int
+	EntryMax                              float64 // worst acceptable premium
 }
 
 func (e *Engine) signalView(d *day, now time.Time, c *strategy.Candidate, lp *livePos, conf confidence.Result, gates, regime []strategy.Check, exitCosts float64) signalView {
@@ -240,7 +320,7 @@ func (e *Engine) signalView(d *day, now time.Time, c *strategy.Candidate, lp *li
 	qty := float64(lp.Qty())
 	ps, cs := lp.Pos.SpotStops(ex)
 	v := signalView{
-		Now: now, ValidUntil: now.Add(5 * time.Minute), Underlying: e.cfg.Market.Underlying, C: c, P: lp, Conf: conf,
+		Now: now, ValidUntil: now.Add(5 * time.Minute), Underlying: d.u.Name, C: c, P: lp, Conf: conf,
 		StopCost: lp.Pos.StopCost(ex), TargetCost: lp.Pos.TargetCost(ex), PutStop: ps, CallStop: cs,
 		Gates: gates, Regime: regime, Spot: e.spot(d), VIX: d.vix,
 		EntryMin:  c.Credit * (1 - e.cfg.Risk.MaxSlippagePctCredit/100),
@@ -248,6 +328,14 @@ func (e *Engine) signalView(d *day, now time.Time, c *strategy.Candidate, lp *li
 	}
 	v.StopLoss = (v.StopCost - lp.Pos.EntryCredit) * qty
 	v.TargetGross = (lp.Pos.EntryCredit - v.TargetCost) * qty
+	if c.Setup.IsLong() {
+		prem := lp.Pos.Premium()
+		v.StopValue, v.TargetValue = lp.Pos.LongStopValue(ex), lp.Pos.LongTargetValue(ex)
+		v.TimeStopValue, v.TimeStopMin = lp.Pos.LongTimeStopValue(ex), ex.LongTimeStopMin
+		v.EntryMax = -c.Credit * (1 + e.cfg.Risk.MaxSlippagePctCredit/100)
+		v.StopLoss = (prem - v.StopValue) * qty
+		v.TargetGross = (v.TargetValue - prem) * qty
+	}
 	v.RoundTrip = lp.EntryCosts + exitCosts
 	v.TargetNet = v.TargetGross - v.RoundTrip
 	return v

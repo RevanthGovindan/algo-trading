@@ -28,7 +28,23 @@ const (
 	BullPut    Setup = "BULL_PUT"
 	BearCall   Setup = "BEAR_CALL"
 	IronCondor Setup = "IRON_CONDOR"
+	LongCall   Setup = "LONG_CALL"
+	LongPut    Setup = "LONG_PUT"
 )
+
+// IsLong is true for option-buying setups (single long leg, debit paid).
+func (s Setup) IsLong() bool { return s == LongCall || s == LongPut }
+
+// LongSetupFor maps a trend regime to its option-buying setup.
+func LongSetupFor(r Regime) (Setup, bool) {
+	switch r {
+	case TrendUp:
+		return LongCall, true
+	case TrendDown:
+		return LongPut, true
+	}
+	return "", false
+}
 
 func SetupFor(r Regime) (Setup, bool) {
 	switch r {

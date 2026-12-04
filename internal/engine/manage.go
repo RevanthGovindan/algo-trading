@@ -46,12 +46,12 @@ func (e *Engine) closePaper(ctx context.Context, d *day, now time.Time, reason s
 		return
 	}
 	d.pos = nil
-	halt := e.risk.OnClosed(risk.ClosedTrade{Setup: p.Pos.Setup, ClosedAt: now, NetPnL: net, Reason: reason}, e.cal)
+	halt := e.risk.OnClosed(risk.ClosedTrade{Underlying: d.u.Name, Setup: p.Pos.Setup, ClosedAt: now, NetPnL: net, Reason: reason}, e.cal)
 
 	e.tg.Channel(ctx, formatExit(exitView{
 		P: p, Now: now, Reason: reason, Detail: detail, Debit: debit, MidDebit: mid, Gross: gross, Costs: totalCosts, Net: net,
 		DayPnL: e.risk.DayPnL(now), WeekPnL: e.risk.WeekPnL(now), MonthPnL: e.risk.MonthPnL(now),
-		Equity: e.risk.Equity(), Drawdown: e.risk.Drawdown(), Legs: legs, Quotes: d.quotes, Underlying: e.cfg.Market.Underlying,
+		Equity: e.risk.Equity(), Drawdown: e.risk.Drawdown(), Legs: legs, Quotes: d.quotes, Underlying: d.u.Name,
 	}))
 	e.log.Info("paper position closed", "trade", p.TradeID, "reason", reason, "net", net)
 	e.persistHalt(ctx, halt)
@@ -73,25 +73,26 @@ type exitView struct {
 
 func (e *Engine) dailyReport(ctx context.Context, d *day, now time.Time) {
 	from := calendar.Midnight(now)
-	trades, err := e.st.TradesOpenedSince(ctx, from)
+	trades, err := e.st.TradesOpenedSince(ctx, d.u.Name, from)
 	if err != nil {
 		e.log.Warn("report trades", "err", err)
 	}
-	stats, err := e.st.DayStats(ctx, from, from.AddDate(0, 0, 1))
+	stats, err := e.st.DayStats(ctx, d.u.Name, from, from.AddDate(0, 0, 1))
 	if err != nil {
 		e.log.Warn("report stats", "err", err)
 	}
 	r := reportView{
-		Date: now, Trades: trades, Stats: stats,
+		Underlying: d.u.Name, Date: now, Trades: trades, Stats: stats,
 		DayPnL: e.risk.DayPnL(now), WeekPnL: e.risk.WeekPnL(now), MonthPnL: e.risk.MonthPnL(now),
 		Equity: e.risk.Equity(), Drawdown: e.risk.Drawdown(), Capital: e.cfg.Capital,
 		Incidents: d.incidents, Halt: e.risk.Halt, Expiry: d.expiry, DTE: d.dte,
 	}
-	_ = e.st.SaveDailyReport(ctx, from, r)
+	_ = e.st.SaveDailyReport(ctx, d.u.Name, from, r)
 	e.tg.Channel(ctx, formatReport(r))
 }
 
 type reportView struct {
+	Underlying                string
 	Date                      time.Time
 	Trades                    []store.TradeSummary
 	Stats                     store.DayStats

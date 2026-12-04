@@ -1,6 +1,8 @@
 # algo-options
 
-A paper-trading signal engine for NIFTY intraday credit spreads. It uses Kite Connect for data and Telegram for alerts. Code is Go; storage is Postgres.
+**How trades are decided:** see [docs/trading-logic.md](docs/trading-logic.md) for every rule, parameter, exit and risk limit.
+
+A paper-trading signal engine for NIFTY and BANKNIFTY intraday option trades (credit spreads and option buys). It uses Kite Connect for data and Telegram for alerts. Code is Go; storage is Postgres.
 
 **This build cannot place orders.** The Kite client is read-only, and `mode` must be `paper` or the program refuses to start. Every trade is simulated against the live order book and posted to Telegram.
 

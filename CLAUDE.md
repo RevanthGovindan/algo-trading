@@ -1,6 +1,6 @@
 # algo-options: working rules
 
-Paper-trading signal engine for NIFTY options on Zerodha Kite. Written in Go, stores data in Postgres, and posts to a Telegram channel. Everything runs in Docker (`docker-compose.yml`).
+Paper-trading signal engine for NIFTY and BANKNIFTY options on Zerodha Kite. Written in Go, stores data in Postgres, and posts to a Telegram channel. Everything runs in Docker (`docker-compose.yml`).
 
 ## Hard rules
 - **No real orders, ever.** The Kite client is read-only by design and `config.validate()` requires `mode: paper`. Never add order placement, modification or cancellation code, or a non-paper mode, unless the user explicitly asks.
@@ -19,11 +19,12 @@ Paper-trading signal engine for NIFTY options on Zerodha Kite. Written in Go, st
   - `config`: secrets come from the environment first, then a `.env` file (local only); parameters from `config/config.yaml`; `ALGO_DB_HOST` and `ALGO_DB_PORT` override the DB address.
   - `calendar`: IST time, holidays, events.
   - `kite`: TOTP login, read-only client.
-  - `instruments`, `marketdata` (ticker, 1m candles), `indicators`, `options` (Black-Scholes, IV, implied forward), `strategy` (regime, selector, exits), `confidence`, `risk`, `paper` (book-walk fills), `costs`.
+  - `instruments`, `marketdata` (ticker, 1m candles), `indicators`, `options` (Black-Scholes, IV, implied forward), `strategy` (regime, spread selector, option-buy selector `long.go`, exits), `confidence`, `risk`, `paper` (book-walk fills), `costs`.
   - `store`: Postgres, with migrations embedded from `internal/store/migrations`.
+  - `prob`: Monte Carlo probability of profit under the engine's own exits. It's a no-edge model on one variance clock: shown on signals, never used to gate entries.
   - `notify`: Telegram.
   - `netx`: forces IPv4.
-  - `engine`: the day loop.
+  - `engine`: the day loop. One `session` per trading day: one Kite login, one live-data stream (the union of all indices' tokens), and one `day` per index, all stepped by a single goroutine. Risk is shared, positions are per index.
 - `config/`:
   - `config.yaml`: all strategy and risk parameters.
   - `market-holidays.json`, `events.yaml`: the user maintains these.
@@ -31,6 +32,9 @@ Paper-trading signal engine for NIFTY options on Zerodha Kite. Written in Go, st
 - `docker-compose.yml`: `postgres` plus `algo` (the latter behind the `engine` profile). Image `ghcr.io/revanthgovindan/algo-trading:${ALGO_TAG:-latest}`. Every secret is passed as `environment:` from the `.env` next to the compose file. Named volumes: `algo-pg` and `algo-data`. The structured log `algo.jsonl` goes to the host folder `${ALGO_LOG_DIR:-./logs}` (on the server `ALGO_LOG_DIR=/home/ec2-user/logs`, owned by uid 65532).
 - `.github/workflows/build.yml`: on push to `main`, runs `make test`, then builds the linux/amd64 image and pushes it to GHCR (`:<sha>` and `:latest`). The `deploy` job then SSHes to the server with a key locked by a forced command to: pull the image, validate it, recreate the engine, and check that it's running. It skips Mon–Fri 09:00–15:40 IST unless run with `force_deploy`, and a 15:45 IST weekday schedule catches up. Secrets: `DEPLOY_HOST`, `DEPLOY_SSH_KEY`, `DEPLOY_KNOWN_HOSTS`. Images are built only in CI; the server never builds.
 - `Makefile`: `make help`. All targets are local dev: test, image, db, up, down, logs, status, clean.
+
+- Indices are configured in `config.yaml` → `market.underlyings`, with per-index overrides. Every per-index table has an `underlying` column (migration 002). BANKNIFTY has a monthly expiry only.
+- `docs/trading-logic.md`: the human-readable spec of every entry, sizing, exit and risk rule. **Update it in the same change whenever strategy, risk, exit or confidence logic or `config.yaml` values change.**
 
 ## Verify changes
 - `make test` (go vet plus unit tests) after any Go change.

@@ -21,6 +21,7 @@ const (
 	ExitInvalidation ExitReason = "SETUP_INVALIDATED"
 	ExitTarget       ExitReason = "TARGET"
 	ExitEmergency    ExitReason = "EMERGENCY"
+	ExitNoFollow     ExitReason = "NO_FOLLOW_THROUGH" // long option didn't move in time
 )
 
 // CloseCost is the per-unit cost to close at top of book: buy back shorts at
@@ -80,8 +81,23 @@ type ExitInput struct {
 	SquareOff config.Clock
 }
 
+// Long-option thresholds on the option's bid (per unit).
+func (p OpenPosition) Premium() float64 { return -p.EntryCredit }
+func (p OpenPosition) LongStopValue(e config.Exits) float64 {
+	return (1 - e.LongStopPct) * p.Premium()
+}
+func (p OpenPosition) LongTargetValue(e config.Exits) float64 {
+	return (1 + e.LongTargetPct) * p.Premium()
+}
+func (p OpenPosition) LongTimeStopValue(e config.Exits) float64 {
+	return (1 + e.LongTimeStopMinGainPct) * p.Premium()
+}
+
 // CheckExit returns the first exit rule that fires, in priority order.
 func CheckExit(p OpenPosition, in ExitInput, e config.Exits) (ExitReason, string) {
+	if p.Setup.IsLong() {
+		return checkLongExit(p, in, e)
+	}
 	now := in.Now
 	if !now.Before(in.SquareOff.On(now)) {
 		return ExitTime, "square-off time " + in.SquareOff.String()
@@ -93,10 +109,10 @@ func CheckExit(p OpenPosition, in ExitInput, e config.Exits) (ExitReason, string
 		last := in.Spot5[n-1].Close
 		ps, cs := p.SpotStops(e)
 		if !math.IsNaN(ps) && last <= ps {
-			return ExitStopSpot, fmt.Sprintf("NIFTY 5m close %.1f <= %.1f", last, ps)
+			return ExitStopSpot, fmt.Sprintf("spot 5m close %.1f <= %.1f", last, ps)
 		}
 		if !math.IsNaN(cs) && last >= cs {
-			return ExitStopSpot, fmt.Sprintf("NIFTY 5m close %.1f >= %.1f", last, cs)
+			return ExitStopSpot, fmt.Sprintf("spot 5m close %.1f >= %.1f", last, cs)
 		}
 	}
 	if r := invalidated(p, in, e); r != "" {
@@ -108,13 +124,46 @@ func CheckExit(p OpenPosition, in ExitInput, e config.Exits) (ExitReason, string
 	return ExitNone, ""
 }
 
+// checkLongExit: time, premium stop, breakout failure, target, no follow-through.
+// CloseCost for a single long leg is -bid, so the option's value is -CloseCost.
+func checkLongExit(p OpenPosition, in ExitInput, e config.Exits) (ExitReason, string) {
+	now := in.Now
+	if !now.Before(in.SquareOff.On(now)) {
+		return ExitTime, "square-off time " + in.SquareOff.String()
+	}
+	value := -in.CloseCost
+	if in.CostOK && value <= p.LongStopValue(e) {
+		return ExitStopValue, fmt.Sprintf("option bid %.2f <= stop %.2f (-%.0f%%)", value, p.LongStopValue(e), e.LongStopPct*100)
+	}
+	if n := len(in.Spot5); n > 0 && closedAfter(in.Spot5[n-1], p.OpenedAt) {
+		last := in.Spot5[n-1].Close
+		if p.Setup == LongCall && last <= p.ORHigh {
+			return ExitInvalidation, fmt.Sprintf("breakout failed: spot 5m close %.1f back inside opening range (<= %.1f)", last, p.ORHigh)
+		}
+		if p.Setup == LongPut && last >= p.ORLow {
+			return ExitInvalidation, fmt.Sprintf("breakout failed: spot 5m close %.1f back inside opening range (>= %.1f)", last, p.ORLow)
+		}
+	}
+	if r := invalidated(p, in, e); r != "" {
+		return ExitInvalidation, r
+	}
+	if in.CostOK && value >= p.LongTargetValue(e) {
+		return ExitTarget, fmt.Sprintf("option bid %.2f >= target %.2f (+%.0f%%)", value, p.LongTargetValue(e), e.LongTargetPct*100)
+	}
+	if e.LongTimeStopMin > 0 && in.CostOK && now.Sub(p.OpenedAt) >= time.Duration(e.LongTimeStopMin)*time.Minute &&
+		value < p.LongTimeStopValue(e) {
+		return ExitNoFollow, fmt.Sprintf("after %dm option bid %.2f < %.2f (+%.0f%%)", e.LongTimeStopMin, value, p.LongTimeStopValue(e), e.LongTimeStopMinGainPct*100)
+	}
+	return ExitNone, ""
+}
+
 // closedAfter: the 5m candle completed after the position was opened.
 func closedAfter(c ind.Candle, t time.Time) bool { return c.Start.Add(5 * time.Minute).After(t) }
 
 func invalidated(p OpenPosition, in ExitInput, e config.Exits) string {
 	n := e.InvalidationCloses
 	switch p.Setup {
-	case BullPut, BearCall:
+	case BullPut, BearCall, LongCall, LongPut:
 		if len(in.Fut5) < n {
 			return ""
 		}
@@ -123,7 +172,8 @@ func invalidated(p OpenPosition, in ExitInput, e config.Exits) string {
 			if !closedAfter(c, p.OpenedAt) || math.IsNaN(in.FutVWAP5[i]) {
 				return ""
 			}
-			wrong := (p.Setup == BullPut && c.Close < in.FutVWAP5[i]) || (p.Setup == BearCall && c.Close > in.FutVWAP5[i])
+			bullish := p.Setup == BullPut || p.Setup == LongCall
+			wrong := (bullish && c.Close < in.FutVWAP5[i]) || (!bullish && c.Close > in.FutVWAP5[i])
 			if !wrong {
 				return ""
 			}

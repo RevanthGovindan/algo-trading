@@ -92,8 +92,34 @@ func sleepUntil(ctx context.Context, t time.Time) bool {
 	}
 }
 
-// day holds everything for one session. Only the engine goroutine touches it.
+// session is one trading day across all configured indices: a single Kite
+// login and client (shared historical rate limit) and a single live-data
+// stream carrying every index's instruments.
+type session struct {
+	kc     *kite.Client
+	stream *marketdata.Stream
+	days   []*day
+}
+
+// openPositions counts open paper positions across indices.
+func (ss *session) openPositions() int {
+	n := 0
+	for _, d := range ss.days {
+		if d.pos != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// day holds everything for one index for one session. Only the engine
+// goroutine touches it.
 type day struct {
+	u       config.Underlying
+	strikes config.Strikes // global settings with u's overrides
+	buy     config.Buy
+	sess    *session
+
 	date     time.Time
 	kc       *kite.Client
 	uni      *instruments.Universe
@@ -126,6 +152,7 @@ type day struct {
 	preparedAt   time.Time // when the stream was started
 	readySent    bool      // "ready" ops message sent (first connect)
 	readyAlerted bool      // "not connected" ops alert sent
+	lastRecord   time.Time // last option-quote snapshot
 }
 
 type livePos struct {
@@ -148,7 +175,6 @@ func (e *Engine) runDay(ctx context.Context, now time.Time) error {
 	if !sleepUntil(ctx, e.cfg.Session.PrepareAt.On(now)) {
 		return context.Canceled
 	}
-	d := &day{date: calendar.Midnight(now), quotes: map[uint32]marketdata.Quote{}, subs: map[uint32]bool{}, healthy: true}
 	e.risk.ResetDay()
 	if err := e.loadRiskState(ctx, now); err != nil {
 		return fmt.Errorf("risk state: %w", err)
@@ -158,32 +184,59 @@ func (e *Engine) runDay(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	d.kc = kite.NewClient(e.cfg.Secrets.KiteAPIKey, sess.AccessToken)
-
-	d.uni, err = instruments.Load(ctx, d.kc, e.cfg.Market.Underlying, e.cfg.Market.IndexSymbol, e.cfg.Market.VIXSymbol, now)
-	if err != nil {
-		return err
+	ss := &session{
+		kc:     kite.NewClient(e.cfg.Secrets.KiteAPIKey, sess.AccessToken),
+		stream: marketdata.NewStream(e.cfg.Secrets.KiteAPIKey, sess.AccessToken),
 	}
-	e.pickExpiry(d, now)
-	if err := e.warmup(ctx, d, time.Now()); err != nil {
-		return fmt.Errorf("warmup: %w", err)
+	for _, u := range e.cfg.Market.Underlyings {
+		d, err := e.prepareDay(ctx, ss, u, now)
+		if err != nil {
+			// One index failing (e.g. instruments or history) must not stop the others.
+			e.log.Error("index not prepared", "u", u.Name, "err", err)
+			e.st.Event(ctx, "ERROR", "index_not_prepared", u.Name+": "+err.Error(), nil)
+			e.tg.Ops(ctx, "⚠️ <b>"+notify.Esc(u.Name)+" not prepared</b>, skipped today: "+notify.Esc(err.Error()))
+			continue
+		}
+		ss.days = append(ss.days, d)
 	}
-	if err := e.recoverPositions(ctx, d); err != nil {
+	if len(ss.days) == 0 {
+		return errors.New("no index could be prepared")
+	}
+	if err := e.recoverPositions(ctx, ss); err != nil {
 		return fmt.Errorf("recover positions: %w", err)
 	}
 
-	e.log.Info("session prepared", "expiry", calendar.Day(d.expiry), "dte", d.dte, "lot", d.uni.Future.LotSize,
-		"prev_close", d.ctx.PrevClose, "daily_atr", math.Round(d.ctx.DailyATR))
-	e.st.Event(ctx, "INFO", "session_prepared", "ready", map[string]any{"expiry": calendar.Day(d.expiry), "dte": d.dte})
-
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	d.stream = marketdata.NewStream(e.cfg.Secrets.KiteAPIKey, sess.AccessToken)
-	d.preparedAt = time.Now().In(calendar.IST)
-	e.resubscribe(d, d.ctx.PrevClose)
-	go d.stream.Serve(streamCtx)
+	for _, d := range ss.days {
+		d.preparedAt = time.Now().In(calendar.IST)
+		e.resubscribe(d, d.ctx.PrevClose)
+	}
+	go ss.stream.Serve(streamCtx)
 
-	return e.loop(ctx, d)
+	return e.loop(ctx, ss)
+}
+
+// prepareDay loads instruments, picks the expiry and warms up one index.
+func (e *Engine) prepareDay(ctx context.Context, ss *session, u config.Underlying, now time.Time) (*day, error) {
+	d := &day{u: u, strikes: e.cfg.StrikesFor(u), buy: e.cfg.BuyFor(u), sess: ss, kc: ss.kc, stream: ss.stream,
+		date: calendar.Midnight(now), quotes: map[uint32]marketdata.Quote{}, subs: map[uint32]bool{}, healthy: true}
+	var err error
+	d.uni, err = instruments.Load(ctx, d.kc, u.Name, u.IndexSymbol, e.cfg.Market.VIXSymbol, now)
+	if err != nil {
+		return nil, err
+	}
+	e.pickExpiry(d, now)
+	if d.expiry.IsZero() {
+		return nil, errors.New("no tradable expiry found")
+	}
+	if err := e.warmup(ctx, d, time.Now()); err != nil {
+		return nil, fmt.Errorf("warmup: %w", err)
+	}
+	e.log.Info("session prepared", "u", u.Name, "expiry", calendar.Day(d.expiry), "dte", d.dte, "lot", d.uni.Future.LotSize,
+		"prev_close", d.ctx.PrevClose, "daily_atr", math.Round(d.ctx.DailyATR))
+	e.st.Event(ctx, "INFO", "session_prepared", u.Name+" ready", map[string]any{"underlying": u.Name, "expiry": calendar.Day(d.expiry), "dte": d.dte})
+	return d, nil
 }
 
 func (e *Engine) ensureSession(ctx context.Context) (kite.Session, error) {
@@ -226,13 +279,13 @@ func (e *Engine) loadRiskState(ctx context.Context, now time.Time) error {
 	}
 	var mc []risk.ClosedTrade
 	for _, c := range month {
-		mc = append(mc, risk.ClosedTrade{Setup: strategy.Setup(c.Setup), ClosedAt: c.ClosedAt, NetPnL: c.NetPnL, Reason: strategy.ExitReason(c.Reason)})
+		mc = append(mc, risk.ClosedTrade{Underlying: c.Underlying, Setup: strategy.Setup(c.Setup), ClosedAt: c.ClosedAt, NetPnL: c.NetPnL, Reason: strategy.ExitReason(c.Reason)})
 	}
 	all, err := e.st.AllClosedPnL(ctx)
 	if err != nil {
 		return err
 	}
-	opened, err := e.st.CountOpenedSince(ctx, calendar.Midnight(now))
+	opened, err := e.st.OpenedSinceByUnderlying(ctx, calendar.Midnight(now))
 	if err != nil {
 		return err
 	}
@@ -251,10 +304,14 @@ func (e *Engine) loadRiskState(ctx context.Context, now time.Time) error {
 	return nil
 }
 
-func (e *Engine) recoverPositions(ctx context.Context, d *day) error {
+func (e *Engine) recoverPositions(ctx context.Context, ss *session) error {
 	open, err := e.st.OpenTrades(ctx)
 	if err != nil {
 		return err
+	}
+	byName := map[string]*day{}
+	for _, d := range ss.days {
+		byName[d.u.Name] = d
 	}
 	for _, t := range open {
 		var lp livePos
@@ -262,20 +319,22 @@ func (e *Engine) recoverPositions(ctx context.Context, d *day) error {
 			return err
 		}
 		lp.TradeID = t.ID
-		if calendar.Day(t.OpenedAt) != calendar.Day(d.date) {
+		d, ok := byName[t.Underlying]
+		if !ok || calendar.Day(t.OpenedAt) != calendar.Day(d.date) {
 			// An intraday paper trade survived past its day (process was down at
-			// square-off). We have no reliable exit price: book the worst case.
+			// square-off), or its index isn't running today. We have no reliable
+			// exit price: book the worst case.
 			now := time.Now()
-			if err := e.st.ForceClose(ctx, t.ID, now, t.Bucket, t.MaxLoss, "found open on a later day; booked at structural max loss"); err != nil {
+			if err := e.st.ForceClose(ctx, t.ID, now, t.Bucket, t.MaxLoss, "found open on a later day (or index not running); booked at structural max loss"); err != nil {
 				return err
 			}
-			e.risk.OnClosed(risk.ClosedTrade{Setup: strategy.Setup(t.Setup), ClosedAt: now, NetPnL: -t.MaxLoss, Reason: strategy.ExitEmergency}, e.cal)
-			e.tg.Ops(ctx, fmt.Sprintf("⚠️ Paper trade #%d from %s was still open; booked at max loss ₹%.0f.", t.ID, calendar.Day(t.OpenedAt), t.MaxLoss))
+			e.risk.OnClosed(risk.ClosedTrade{Underlying: t.Underlying, Setup: strategy.Setup(t.Setup), ClosedAt: now, NetPnL: -t.MaxLoss, Reason: strategy.ExitEmergency}, e.cal)
+			e.tg.Ops(ctx, fmt.Sprintf("⚠️ %s paper trade #%d from %s was still open; booked at max loss ₹%.0f.", t.Underlying, t.ID, calendar.Day(t.OpenedAt), t.MaxLoss))
 			continue
 		}
 		cp := lp
 		d.pos = &cp
-		e.log.Info("resumed open paper position", "trade", t.ID)
+		e.log.Info("resumed open paper position", "u", d.u.Name, "trade", t.ID)
 	}
 	return nil
 }

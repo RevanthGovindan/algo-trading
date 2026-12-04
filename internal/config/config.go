@@ -19,19 +19,21 @@ import (
 )
 
 type Config struct {
-	Mode       string     `yaml:"mode"`
-	Capital    float64    `yaml:"capital"`
-	Database   Database   `yaml:"database"`
-	Market     Market     `yaml:"market"`
-	Session    Session    `yaml:"session"`
-	Filters    Filters    `yaml:"filters"`
-	Regime     Regime     `yaml:"regime"`
-	Strikes    Strikes    `yaml:"strikes"`
-	Exits      Exits      `yaml:"exits"`
-	Risk       Risk       `yaml:"risk"`
-	Costs      Costs      `yaml:"costs"`
-	Paper      Paper      `yaml:"paper"`
-	Confidence Confidence `yaml:"confidence"`
+	Mode        string      `yaml:"mode"`
+	Capital     float64     `yaml:"capital"`
+	Database    Database    `yaml:"database"`
+	Market      Market      `yaml:"market"`
+	Session     Session     `yaml:"session"`
+	Filters     Filters     `yaml:"filters"`
+	Regime      Regime      `yaml:"regime"`
+	Strikes     Strikes     `yaml:"strikes"`
+	Exits       Exits       `yaml:"exits"`
+	Risk        Risk        `yaml:"risk"`
+	Costs       Costs       `yaml:"costs"`
+	Paper       Paper       `yaml:"paper"`
+	Confidence  Confidence  `yaml:"confidence"`
+	Buy         Buy         `yaml:"buy"`
+	Probability Probability `yaml:"probability"`
 
 	Secrets Secrets `yaml:"-"`
 	Root    string  `yaml:"-"`
@@ -45,13 +47,51 @@ type Database struct {
 }
 
 type Market struct {
-	Underlying       string  `yaml:"underlying"`
-	IndexSymbol      string  `yaml:"index_symbol"`
-	VIXSymbol        string  `yaml:"vix_symbol"`
-	StrikesAroundATM int     `yaml:"strikes_around_atm"`
-	RiskFreeRate     float64 `yaml:"risk_free_rate"`
-	HolidaysFile     string  `yaml:"holidays_file"`
-	EventsFile       string  `yaml:"events_file"`
+	Underlyings      []Underlying `yaml:"underlyings"`
+	VIXSymbol        string       `yaml:"vix_symbol"`
+	StrikesAroundATM int          `yaml:"strikes_around_atm"`
+	RiskFreeRate     float64      `yaml:"risk_free_rate"`
+	HolidaysFile     string       `yaml:"holidays_file"`
+	EventsFile       string       `yaml:"events_file"`
+}
+
+// Underlying is one index the engine trades, with optional per-index
+// overrides (zero values fall back to the global strikes/buy settings).
+type Underlying struct {
+	Name          string    `yaml:"name"`         // NFO option/future "name", e.g. NIFTY, BANKNIFTY
+	IndexSymbol   string    `yaml:"index_symbol"` // NSE INDICES tradingsymbol, e.g. "NIFTY 50", "NIFTY BANK"
+	Widths        []float64 `yaml:"widths"`
+	MinVolumeLots float64   `yaml:"min_volume_lots"`
+	MinOILots     float64   `yaml:"min_oi_lots"`
+	BuyDeltaMin   float64   `yaml:"buy_delta_min"`
+	BuyDeltaMax   float64   `yaml:"buy_delta_max"`
+}
+
+// StrikesFor returns the strike/liquidity settings with u's overrides applied.
+func (c *Config) StrikesFor(u Underlying) Strikes {
+	s := c.Strikes
+	if len(u.Widths) > 0 {
+		s.Widths = u.Widths
+	}
+	if u.MinVolumeLots > 0 {
+		s.MinVolumeLots = u.MinVolumeLots
+	}
+	if u.MinOILots > 0 {
+		s.MinOILots = u.MinOILots
+	}
+	return s
+}
+
+// BuyFor returns the option-buying settings with u's overrides applied.
+func (c *Config) BuyFor(u Underlying) Buy {
+	b := c.Buy
+	if u.BuyDeltaMin > 0 {
+		b.DeltaMin = u.BuyDeltaMin
+	}
+	if u.BuyDeltaMax > 0 {
+		b.DeltaMax = u.BuyDeltaMax
+	}
+	return b
 }
 
 type Session struct {
@@ -115,6 +155,12 @@ type Exits struct {
 	TargetCapturePct   float64 `yaml:"target_capture_pct"`
 	SpotStopEMFraction float64 `yaml:"spot_stop_em_fraction"`
 	InvalidationCloses int     `yaml:"invalidation_closes"`
+
+	// Long options (LONG_CALL / LONG_PUT), as fractions of the entry premium.
+	LongStopPct            float64 `yaml:"long_stop_pct"`
+	LongTargetPct          float64 `yaml:"long_target_pct"`
+	LongTimeStopMin        int     `yaml:"long_time_stop_min"`
+	LongTimeStopMinGainPct float64 `yaml:"long_time_stop_min_gain_pct"`
 }
 
 type Risk struct {
@@ -126,7 +172,8 @@ type Risk struct {
 	MaxDrawdownPct       float64 `yaml:"max_drawdown_pct"`
 	MaxLossesPerDay      int     `yaml:"max_losses_per_day"`
 	MaxConsecutiveLosses int     `yaml:"max_consecutive_losses"`
-	MaxTradesPerDay      int     `yaml:"max_trades_per_day"`
+	MaxTradesPerDay      int     `yaml:"max_trades_per_day"` // per index
+	MaxOpenPositions     int     `yaml:"max_open_positions"` // across indices, at most 1 per index
 	ReentryCooldownMin   int     `yaml:"reentry_cooldown_min"`
 	VIXSpikeHaltPct      float64 `yaml:"vix_spike_halt_pct"`
 	SpotMoveHaltPct      float64 `yaml:"spot_move_halt_pct"`
@@ -149,6 +196,23 @@ type Costs struct {
 type Paper struct {
 	SlippageTicks    int  `yaml:"slippage_ticks"`
 	TradeUnvalidated bool `yaml:"trade_unvalidated"`
+}
+
+// Buy configures option buying on fresh trend breakouts.
+type Buy struct {
+	Enabled              bool    `yaml:"enabled"`
+	MaxBreakoutAgeMin    int     `yaml:"max_breakout_age_min"`
+	RSIMin               float64 `yaml:"rsi_min"` // calls: RSI >= this; puts: RSI <= 100-this
+	MinDTE               int     `yaml:"min_dte"`
+	LastEntry            Clock   `yaml:"last_entry"`
+	DeltaMin             float64 `yaml:"delta_min"`
+	DeltaMax             float64 `yaml:"delta_max"`
+	MaxPremiumPctCapital float64 `yaml:"max_premium_pct_capital"`
+}
+
+// Probability configures the Monte Carlo estimate shown on signals.
+type Probability struct {
+	Paths int `yaml:"paths"`
 }
 
 type Confidence struct {
@@ -290,6 +354,39 @@ func (c *Config) validate() error {
 	}
 	if c.Exits.TargetCapturePct <= 0 || c.Exits.TargetCapturePct >= 1 {
 		errs = append(errs, errors.New("exits.target_capture_pct must be in (0,1)"))
+	}
+	if c.Risk.MaxOpenPositions < 1 {
+		errs = append(errs, errors.New("risk.max_open_positions must be >= 1"))
+	}
+	if len(c.Market.Underlyings) == 0 {
+		errs = append(errs, errors.New("market.underlyings is empty"))
+	}
+	seen := map[string]bool{}
+	for _, u := range c.Market.Underlyings {
+		if u.Name == "" || u.IndexSymbol == "" {
+			errs = append(errs, errors.New("market.underlyings: name and index_symbol are required"))
+		}
+		if seen[u.Name] {
+			errs = append(errs, fmt.Errorf("market.underlyings: %s listed twice", u.Name))
+		}
+		seen[u.Name] = true
+		if b := c.BuyFor(u); c.Buy.Enabled && (b.DeltaMin <= 0 || b.DeltaMax <= b.DeltaMin || b.DeltaMax >= 1) {
+			errs = append(errs, fmt.Errorf("%s: buy delta range must satisfy 0 < min < max < 1", u.Name))
+		}
+	}
+	if c.Buy.Enabled {
+		if c.Exits.LongStopPct <= 0 || c.Exits.LongStopPct >= 1 {
+			errs = append(errs, errors.New("exits.long_stop_pct must be in (0,1)"))
+		}
+		if c.Exits.LongTargetPct <= 0 {
+			errs = append(errs, errors.New("exits.long_target_pct must be > 0"))
+		}
+		if c.Buy.DeltaMin <= 0 || c.Buy.DeltaMax <= c.Buy.DeltaMin || c.Buy.DeltaMax >= 1 {
+			errs = append(errs, errors.New("buy.delta_min/max must satisfy 0 < min < max < 1"))
+		}
+		if c.Buy.MaxPremiumPctCapital <= 0 || c.Buy.MaxPremiumPctCapital > 10 {
+			errs = append(errs, errors.New("buy.max_premium_pct_capital must be in (0, 10]"))
+		}
 	}
 	return errors.Join(errs...)
 }

@@ -108,13 +108,14 @@ func (s *Store) DeleteState(ctx context.Context, key string) error {
 	return err
 }
 
-func (s *Store) SaveEvaluation(ctx context.Context, ts time.Time, regime, decision, reason string, spot, vix float64, checks any) error {
-	_, err := s.db.Exec(ctx, `INSERT INTO evaluations(ts,regime,decision,reason,spot,vix,checks) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-		ts, regime, decision, reason, spot, vix, js(checks))
+func (s *Store) SaveEvaluation(ctx context.Context, underlying string, ts time.Time, regime, decision, reason string, spot, vix float64, checks any) error {
+	_, err := s.db.Exec(ctx, `INSERT INTO evaluations(underlying,ts,regime,decision,reason,spot,vix,checks) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+		underlying, ts, regime, decision, reason, spot, vix, js(checks))
 	return err
 }
 
 type SignalRow struct {
+	Underlying string
 	TS         time.Time
 	Setup      string
 	Bucket     string
@@ -128,14 +129,15 @@ type SignalRow struct {
 
 func (s *Store) InsertSignal(ctx context.Context, r SignalRow) (int64, error) {
 	var id int64
-	err := s.db.QueryRow(ctx, `INSERT INTO signals(ts,setup,bucket,expiry,candidate,confidence,conditions,valid_until,status)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
-		r.TS, r.Setup, r.Bucket, r.Expiry, js(r.Candidate), js(r.Confidence), js(r.Conditions), r.ValidUntil, r.Status).Scan(&id)
+	err := s.db.QueryRow(ctx, `INSERT INTO signals(ts,setup,bucket,expiry,candidate,confidence,conditions,valid_until,status,underlying)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+		r.TS, r.Setup, r.Bucket, r.Expiry, js(r.Candidate), js(r.Confidence), js(r.Conditions), r.ValidUntil, r.Status, r.Underlying).Scan(&id)
 	return id, err
 }
 
 type Trade struct {
 	ID          int64
+	Underlying  string
 	SignalID    int64
 	Setup       string
 	Bucket      string
@@ -155,9 +157,9 @@ type Trade struct {
 
 func (s *Store) InsertTrade(ctx context.Context, t Trade) (int64, error) {
 	var id int64
-	err := s.db.QueryRow(ctx, `INSERT INTO paper_trades(signal_id,setup,bucket,expiry,lots,lot_size,legs,opened_at,entry_credit,mid_credit,max_loss,state)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
-		t.SignalID, t.Setup, t.Bucket, t.Expiry, t.Lots, t.LotSize, []byte(t.Legs), t.OpenedAt, t.EntryCredit, t.MidCredit, t.MaxLoss, []byte(t.State)).Scan(&id)
+	err := s.db.QueryRow(ctx, `INSERT INTO paper_trades(signal_id,setup,bucket,expiry,lots,lot_size,legs,opened_at,entry_credit,mid_credit,max_loss,state,underlying)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id`,
+		t.SignalID, t.Setup, t.Bucket, t.Expiry, t.Lots, t.LotSize, []byte(t.Legs), t.OpenedAt, t.EntryCredit, t.MidCredit, t.MaxLoss, []byte(t.State), t.Underlying).Scan(&id)
 	return id, err
 }
 
@@ -196,7 +198,7 @@ func (s *Store) CloseTrade(ctx context.Context, c TradeClose) error {
 }
 
 func (s *Store) OpenTrades(ctx context.Context) ([]Trade, error) {
-	rows, err := s.db.Query(ctx, `SELECT id,COALESCE(signal_id,0),setup,bucket,expiry,lots,lot_size,legs,opened_at,entry_credit,mid_credit,max_loss,state
+	rows, err := s.db.Query(ctx, `SELECT id,underlying,COALESCE(signal_id,0),setup,bucket,expiry,lots,lot_size,legs,opened_at,entry_credit,mid_credit,max_loss,state
 		FROM paper_trades WHERE closed_at IS NULL ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -205,7 +207,7 @@ func (s *Store) OpenTrades(ctx context.Context) ([]Trade, error) {
 	var out []Trade
 	for rows.Next() {
 		var t Trade
-		if err := rows.Scan(&t.ID, &t.SignalID, &t.Setup, &t.Bucket, &t.Expiry, &t.Lots, &t.LotSize, &t.Legs, &t.OpenedAt, &t.EntryCredit, &t.MidCredit, &t.MaxLoss, &t.State); err != nil {
+		if err := rows.Scan(&t.ID, &t.Underlying, &t.SignalID, &t.Setup, &t.Bucket, &t.Expiry, &t.Lots, &t.LotSize, &t.Legs, &t.OpenedAt, &t.EntryCredit, &t.MidCredit, &t.MaxLoss, &t.State); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -214,17 +216,18 @@ func (s *Store) OpenTrades(ctx context.Context) ([]Trade, error) {
 }
 
 type Closed struct {
-	ID       int64
-	Setup    string
-	OpenedAt time.Time
-	ClosedAt time.Time
-	NetPnL   float64
-	Reason   string
+	ID         int64
+	Underlying string
+	Setup      string
+	OpenedAt   time.Time
+	ClosedAt   time.Time
+	NetPnL     float64
+	Reason     string
 }
 
 // ClosedSince returns closed paper trades ordered by close time.
 func (s *Store) ClosedSince(ctx context.Context, since time.Time) ([]Closed, error) {
-	rows, err := s.db.Query(ctx, `SELECT id,setup,opened_at,closed_at,net_pnl,exit_reason FROM paper_trades
+	rows, err := s.db.Query(ctx, `SELECT id,underlying,setup,opened_at,closed_at,net_pnl,exit_reason FROM paper_trades
 		WHERE closed_at IS NOT NULL AND closed_at >= $1 ORDER BY closed_at`, since)
 	if err != nil {
 		return nil, err
@@ -233,7 +236,7 @@ func (s *Store) ClosedSince(ctx context.Context, since time.Time) ([]Closed, err
 	var out []Closed
 	for rows.Next() {
 		var c Closed
-		if err := rows.Scan(&c.ID, &c.Setup, &c.OpenedAt, &c.ClosedAt, &c.NetPnL, &c.Reason); err != nil {
+		if err := rows.Scan(&c.ID, &c.Underlying, &c.Setup, &c.OpenedAt, &c.ClosedAt, &c.NetPnL, &c.Reason); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -264,6 +267,7 @@ func (s *Store) Outcomes(ctx context.Context, bucket string) ([]Outcome, error) 
 }
 
 type QuoteRow struct {
+	Underlying                                   string
 	TS                                           time.Time
 	Token                                        uint32
 	Symbol                                       string
@@ -289,10 +293,10 @@ func (s *Store) InsertQuotes(ctx context.Context, rows []QuoteRow) error {
 	// skips duplicates instead of failing the whole snapshot.
 	b := &pgx.Batch{}
 	for _, r := range rows {
-		b.Queue(`INSERT INTO option_quotes(ts,token,symbol,expiry,strike,opt_type,spot,bid,ask,bid_qty,ask_qty,ltp,volume,oi,iv,delta)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT (ts,token) DO NOTHING`,
+		b.Queue(`INSERT INTO option_quotes(ts,token,symbol,expiry,strike,opt_type,spot,bid,ask,bid_qty,ask_qty,ltp,volume,oi,iv,delta,underlying)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) ON CONFLICT (ts,token) DO NOTHING`,
 			r.TS, int64(r.Token), r.Symbol, r.Expiry, r.Strike, r.Type, nullable(r.Spot), nullable(r.Bid), nullable(r.Ask),
-			nullable(r.BidQty), nullable(r.AskQty), nullable(r.LTP), nullable(r.Vol), nullable(r.OI), nullable(r.IV), nullable(r.Delta))
+			nullable(r.BidQty), nullable(r.AskQty), nullable(r.LTP), nullable(r.Vol), nullable(r.OI), nullable(r.IV), nullable(r.Delta), r.Underlying)
 	}
 	return s.db.SendBatch(ctx, b).Close()
 }
@@ -303,13 +307,13 @@ type DayStats struct {
 	Rejections  map[string]int `json:"top_rejections"`
 }
 
-func (s *Store) DayStats(ctx context.Context, from, to time.Time) (DayStats, error) {
+func (s *Store) DayStats(ctx context.Context, underlying string, from, to time.Time) (DayStats, error) {
 	d := DayStats{Rejections: map[string]int{}}
-	if err := s.db.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE decision='SIGNAL') FROM evaluations WHERE ts>=$1 AND ts<$2`, from, to).
+	if err := s.db.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE decision='SIGNAL') FROM evaluations WHERE ts>=$1 AND ts<$2 AND underlying=$3`, from, to, underlying).
 		Scan(&d.Evaluations, &d.Signals); err != nil {
 		return d, err
 	}
-	rows, err := s.db.Query(ctx, `SELECT reason, count(*) FROM evaluations WHERE ts>=$1 AND ts<$2 AND decision<>'SIGNAL' GROUP BY reason ORDER BY 2 DESC LIMIT 5`, from, to)
+	rows, err := s.db.Query(ctx, `SELECT reason, count(*) FROM evaluations WHERE ts>=$1 AND ts<$2 AND underlying=$3 AND decision<>'SIGNAL' GROUP BY reason ORDER BY 2 DESC LIMIT 5`, from, to, underlying)
 	if err != nil {
 		return d, err
 	}
@@ -325,8 +329,9 @@ func (s *Store) DayStats(ctx context.Context, from, to time.Time) (DayStats, err
 	return d, rows.Err()
 }
 
-func (s *Store) SaveDailyReport(ctx context.Context, day time.Time, data any) error {
-	_, err := s.db.Exec(ctx, `INSERT INTO daily_reports(day,data) VALUES ($1,$2) ON CONFLICT (day) DO UPDATE SET data=EXCLUDED.data`, day, js(data))
+func (s *Store) SaveDailyReport(ctx context.Context, underlying string, day time.Time, data any) error {
+	_, err := s.db.Exec(ctx, `INSERT INTO daily_reports(day,underlying,data) VALUES ($1,$2,$3)
+		ON CONFLICT (day,underlying) DO UPDATE SET data=EXCLUDED.data`, day, underlying, js(data))
 	return err
 }
 
@@ -348,10 +353,23 @@ func (s *Store) AllClosedPnL(ctx context.Context) ([]float64, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) CountOpenedSince(ctx context.Context, since time.Time) (int, error) {
-	var n int
-	err := s.db.QueryRow(ctx, `SELECT count(*) FROM paper_trades WHERE opened_at >= $1`, since).Scan(&n)
-	return n, err
+// OpenedSinceByUnderlying counts trades opened since a time, per index.
+func (s *Store) OpenedSinceByUnderlying(ctx context.Context, since time.Time) (map[string]int, error) {
+	rows, err := s.db.Query(ctx, `SELECT underlying, count(*) FROM paper_trades WHERE opened_at >= $1 GROUP BY underlying`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var u string
+		var n int
+		if err := rows.Scan(&u, &n); err != nil {
+			return nil, err
+		}
+		out[u] = n
+	}
+	return out, rows.Err()
 }
 
 // ForceClose marks a trade closed without market prices (e.g. found open on a
@@ -381,8 +399,9 @@ type TradeSummary struct {
 	Reason   *string    `json:"exit_reason"`
 }
 
-func (s *Store) TradesOpenedSince(ctx context.Context, since time.Time) ([]TradeSummary, error) {
-	rows, err := s.db.Query(ctx, `SELECT id,setup,opened_at,closed_at,net_pnl,exit_reason FROM paper_trades WHERE opened_at >= $1 ORDER BY id`, since)
+func (s *Store) TradesOpenedSince(ctx context.Context, underlying string, since time.Time) ([]TradeSummary, error) {
+	rows, err := s.db.Query(ctx, `SELECT id,setup,opened_at,closed_at,net_pnl,exit_reason FROM paper_trades
+		WHERE opened_at >= $1 AND underlying=$2 ORDER BY id`, since, underlying)
 	if err != nil {
 		return nil, err
 	}

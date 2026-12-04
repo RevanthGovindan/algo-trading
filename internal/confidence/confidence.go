@@ -41,8 +41,12 @@ func dteBand(dte int) string {
 		return "DTE1"
 	case dte <= 3:
 		return "DTE2-3"
+	case dte <= 7:
+		return "DTE4-7"
+	case dte <= 14:
+		return "DTE8-14"
 	default:
-		return "DTE4+"
+		return "DTE15+"
 	}
 }
 
@@ -72,8 +76,9 @@ func timeBand(t time.Time) string {
 	}
 }
 
-func Bucket(setup string, dte int, vix float64, t time.Time) string {
-	return fmt.Sprintf("%s|%s|%s|%s", setup, dteBand(dte), vixBand(vix), timeBand(t))
+// Bucket groups comparable trades: index, setup, DTE band, VIX band, time band.
+func Bucket(underlying, setup string, dte int, vix float64, t time.Time) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%s", underlying, setup, dteBand(dte), vixBand(vix), timeBand(t))
 }
 
 func wilsonLB(wins, n int) float64 {

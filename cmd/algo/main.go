@@ -213,32 +213,39 @@ func check(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	ok("kite profile", err)
 
 	now := time.Now().In(calendar.IST)
-	u, err := instruments.Load(ctx, kc, cfg.Market.Underlying, cfg.Market.IndexSymbol, cfg.Market.VIXSymbol, now)
-	if !ok("instruments", err) {
-		return err
-	}
-	fmt.Printf("  index token %d, VIX token %d, future %s (lot %d), strike step %.0f\n",
-		u.IndexToken, u.VIXToken, u.Future.Symbol, u.Future.LotSize, u.StrikeStep)
-	for i, e := range u.Expiries {
-		if i >= 4 {
-			break
+	var wsTokens []uint32
+	for _, und := range cfg.Market.Underlyings {
+		fmt.Printf("— %s —\n", und.Name)
+		u, err := instruments.Load(ctx, kc, und.Name, und.IndexSymbol, cfg.Market.VIXSymbol, now)
+		if !ok(und.Name+" instruments", err) {
+			continue
 		}
-		fmt.Printf("  expiry %s: %d contracts, DTE %d\n", calendar.Day(e), len(u.Chain(e)), cal.TradingSessionsUntil(now, e))
-	}
-	q, err := kc.OHLC(ctx, "NSE:"+cfg.Market.IndexSymbol)
-	if ok("quote/ohlc", err) {
-		for k, v := range q {
-			fmt.Printf("  %s LTP %.2f, prev close %.2f\n", k, v.LastPrice, v.OHLC.Close)
+		fmt.Printf("  index token %d, VIX token %d, future %s (lot %d), strike step %.0f\n",
+			u.IndexToken, u.VIXToken, u.Future.Symbol, u.Future.LotSize, u.StrikeStep)
+		for i, e := range u.Expiries {
+			if i >= 4 {
+				break
+			}
+			fmt.Printf("  expiry %s: %d contracts, DTE %d\n", calendar.Day(e), len(u.Chain(e)), cal.TradingSessionsUntil(now, e))
 		}
+		q, err := kc.OHLC(ctx, "NSE:"+und.IndexSymbol)
+		if ok(und.Name+" quote/ohlc", err) {
+			for k, v := range q {
+				fmt.Printf("  %s LTP %.2f, prev close %.2f\n", k, v.LastPrice, v.OHLC.Close)
+			}
+		}
+		h, err := kc.Historical(ctx, int(u.IndexToken), "day", now.AddDate(0, 0, -10), now, false)
+		if ok(und.Name+" historical", err) && len(h) > 0 {
+			last := h[len(h)-1]
+			fmt.Printf("  last daily close %.2f on %s\n", last.Close, last.Date.Format("02 Jan"))
+		}
+		wsTokens = append(wsTokens, u.IndexToken)
 	}
-	h, err := kc.Historical(ctx, int(u.IndexToken), "day", now.AddDate(0, 0, -10), now, false)
-	if ok("historical", err) && len(h) > 0 {
-		last := h[len(h)-1]
-		fmt.Printf("  NIFTY last daily close %.2f on %s\n", last.Close, last.Date.Format("02 Jan"))
-	}
-	ticks, err := probeWebSocket(ctx, cfg.Secrets.KiteAPIKey, s.AccessToken, u.IndexToken)
-	if ok("websocket", err) {
-		fmt.Printf("  %d NIFTY ticks in 20s\n", ticks)
+	if len(wsTokens) > 0 {
+		ticks, err := probeWebSocket(ctx, cfg.Secrets.KiteAPIKey, s.AccessToken, wsTokens)
+		if ok("websocket", err) {
+			fmt.Printf("  %d index ticks in 20s\n", ticks)
+		}
 	}
 	if cfg.Secrets.TelegramChannelID == "" {
 		fmt.Println("! telegram     TELEGRAM_CHANNEL_ID not set (run telegram-setup); messages will go to the ops chat")
@@ -249,10 +256,10 @@ func check(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	return nil
 }
 
-// probeWebSocket subscribes to the index for a few seconds.
-func probeWebSocket(ctx context.Context, apiKey, token string, index uint32) (int, error) {
+// probeWebSocket subscribes to the indices for a few seconds.
+func probeWebSocket(ctx context.Context, apiKey, token string, indices []uint32) (int, error) {
 	st := marketdata.NewStream(apiKey, token)
-	st.SetTokens([]uint32{index})
+	st.SetTokens(indices)
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	go st.Serve(ctx)
