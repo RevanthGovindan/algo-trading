@@ -96,9 +96,10 @@ func sleepUntil(ctx context.Context, t time.Time) bool {
 // login and client (shared historical rate limit) and a single live-data
 // stream carrying every index's instruments.
 type session struct {
-	kc     *kite.Client
-	stream *marketdata.Stream
-	days   []*day
+	kc       *kite.Client
+	stream   *marketdata.Stream
+	days     []*day
+	vixSaved bool // INDIA VIX minute candles saved (once per session)
 }
 
 // openPositions counts open paper positions across indices.

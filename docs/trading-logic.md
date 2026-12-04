@@ -62,7 +62,7 @@ Most days don't qualify. **NO TRADE is the normal outcome**, and every NO TRADE 
 | Every second | If a position is open, its exit rules are checked. |
 | Every minute | Bid/ask of about 62 option contracts **per index** are saved to `option_quotes` (column `underlying`). |
 | 15:10 | Any open position is closed (time exit). |
-| 15:35 | A daily report **per index** is posted to the channel (with combined P&L). The engine then sleeps until the next trading day. |
+| 15:35 | A daily report **per index** is posted to the channel (with combined P&L). Then the day's official **1-minute candles** are saved to `minute_candles`: index spot, current futures with open interest, and INDIA VIX. The engine then sleeps until the next trading day. |
 
 ---
 

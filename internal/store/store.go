@@ -416,3 +416,36 @@ func (s *Store) TradesOpenedSince(ctx context.Context, underlying string, since 
 	}
 	return out, rows.Err()
 }
+
+// MinuteCandle is one official 1-minute candle (see migration 003).
+type MinuteCandle struct {
+	Token      uint32
+	TS         time.Time
+	Underlying string
+	Kind       string // SPOT | FUT | VIX
+	Symbol     string
+	Expiry     *time.Time
+	Open       float64
+	High       float64
+	Low        float64
+	Close      float64
+	Volume     int64
+	OI         *int64
+}
+
+// UpsertMinuteCandles writes candles idempotently (re-running a day replaces
+// it with the latest official values).
+func (s *Store) UpsertMinuteCandles(ctx context.Context, rows []MinuteCandle) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	b := &pgx.Batch{}
+	for _, r := range rows {
+		b.Queue(`INSERT INTO minute_candles(token,ts,underlying,kind,symbol,expiry,open,high,low,close,volume,oi)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+			ON CONFLICT (token,ts) DO UPDATE SET open=EXCLUDED.open, high=EXCLUDED.high, low=EXCLUDED.low,
+				close=EXCLUDED.close, volume=EXCLUDED.volume, oi=EXCLUDED.oi`,
+			int64(r.Token), r.TS, r.Underlying, r.Kind, r.Symbol, r.Expiry, r.Open, r.High, r.Low, r.Close, r.Volume, r.OI)
+	}
+	return s.db.SendBatch(ctx, b).Close()
+}

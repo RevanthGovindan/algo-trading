@@ -12,7 +12,7 @@ Paper-trading signal engine for NIFTY and BANKNIFTY options on Zerodha Kite. Wri
 - Commit or push only when asked.
 
 ## Layout
-- `cmd/algo`: CLI with `run | check | login | telegram-setup | telegram-test | status | resume | validate`.
+- `cmd/algo`: CLI with `run | check | login | telegram-setup | telegram-test | status | resume | validate | backfill [N]`.
   - `check` does a real Kite login, so it rotates the session; don't run it casually on the server.
   - `validate` is offline: config, calendar and DB only.
 - `internal/`:
@@ -34,6 +34,10 @@ Paper-trading signal engine for NIFTY and BANKNIFTY options on Zerodha Kite. Wri
 - `Makefile`: `make help`. All targets are local dev: test, image, db, up, down, logs, status, clean.
 
 - Indices are configured in `config.yaml` → `market.underlyings`, with per-index overrides. Every per-index table has an `underlying` column (migration 002). BANKNIFTY has a monthly expiry only.
+- **Backtest data:**
+  - `option_quotes`: per-minute bid/ask/IV/delta of about 62 options per index, recorded live.
+  - `minute_candles`: Kite's official 1-minute candles (index SPOT, current FUT with OI, VIX). Saved after the 15:35 report, and by `algo backfill [N]` (idempotent).
+  - Kite drops expired futures and options history, so these tables are the only long-term copy. Never delete them without an explicit request.
 - `docs/trading-logic.md`: the human-readable spec of every entry, sizing, exit and risk rule. **Update it in the same change whenever strategy, risk, exit or confidence logic or `config.yaml` values change.**
 
 ## Verify changes

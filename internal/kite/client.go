@@ -50,6 +50,15 @@ func (c *Client) Instruments(ctx context.Context, exchange string) (kiteconnect.
 // Historical fetches candles, splitting the range to respect Kite's per-request
 // day limits for intraday intervals.
 func (c *Client) Historical(ctx context.Context, token int, interval string, from, to time.Time, continuous bool) ([]kiteconnect.HistoricalData, error) {
+	return c.historical(ctx, token, interval, from, to, continuous, false)
+}
+
+// HistoricalOI is Historical with open interest (futures and options).
+func (c *Client) HistoricalOI(ctx context.Context, token int, interval string, from, to time.Time) ([]kiteconnect.HistoricalData, error) {
+	return c.historical(ctx, token, interval, from, to, false, true)
+}
+
+func (c *Client) historical(ctx context.Context, token int, interval string, from, to time.Time, continuous, oi bool) ([]kiteconnect.HistoricalData, error) {
 	maxSpan := map[string]time.Duration{
 		"minute": 60 * 24 * time.Hour, "3minute": 100 * 24 * time.Hour, "5minute": 100 * 24 * time.Hour,
 		"15minute": 200 * 24 * time.Hour, "day": 2000 * 24 * time.Hour,
@@ -66,7 +75,7 @@ func (c *Client) Historical(ctx context.Context, token int, interval string, fro
 		if err := c.hist.Wait(ctx); err != nil {
 			return nil, err
 		}
-		chunk, err := c.kc.GetHistoricalData(token, interval, start, end, continuous, false)
+		chunk, err := c.kc.GetHistoricalData(token, interval, start, end, continuous, oi)
 		if err != nil {
 			return nil, err
 		}

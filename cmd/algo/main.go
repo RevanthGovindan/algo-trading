@@ -8,6 +8,7 @@
 //	go run ./cmd/algo status          # halt state, open positions, P&L
 //	go run ./cmd/algo resume          # clear a halt after manual review
 //	go run ./cmd/algo validate        # offline check: config, calendar, DB + migrations (used by deploys)
+//	go run ./cmd/algo backfill [N]    # save the last N trading days of 1-minute index/futures/VIX candles (default 5)
 package main
 
 import (
@@ -74,8 +75,10 @@ func main() {
 		err = resume(ctx, cfg)
 	case "validate":
 		err = validate(ctx, cfg, log)
+	case "backfill":
+		err = backfill(ctx, cfg, log, flag.Arg(1))
 	default:
-		fmt.Println("usage: algo [-root DIR] run|check|login|telegram-setup|telegram-test|status|resume|validate")
+		fmt.Println("usage: algo [-root DIR] run|check|login|telegram-setup|telegram-test|status|resume|validate|backfill [days]")
 	}
 	if err != nil {
 		fail(err)
@@ -171,6 +174,55 @@ func validate(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	}
 	st.Close()
 	fmt.Println("valid: config, calendar, database")
+	return nil
+}
+
+// backfill saves official 1-minute candles (index spot, current futures with
+// OI, INDIA VIX) for the last N trading days. Idempotent. Futures history is
+// only available from Kite until the contract expires.
+func backfill(ctx context.Context, cfg *config.Config, log *slog.Logger, arg string) error {
+	days := 5
+	if arg != "" {
+		n, err := strconv.Atoi(arg)
+		if err != nil || n < 1 || n > 365 {
+			return fmt.Errorf("backfill: days must be 1-365, got %q", arg)
+		}
+		days = n
+	}
+	st, _, cal, err := deps(ctx, cfg, log)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	s, err := kite.EnsureSession(ctx, creds(cfg), cfg.Path("data/kite-session.json"))
+	if err != nil {
+		return err
+	}
+	kc := kite.NewClient(cfg.Secrets.KiteAPIKey, s.AccessToken)
+	now := time.Now().In(calendar.IST)
+	first := calendar.Midnight(now)
+	if !cal.IsTradingDay(now) || now.Before(cfg.Session.Open.On(now)) {
+		first = cal.PrevTradingDay(now)
+	}
+	for i := 1; i < days; i++ {
+		first = cal.PrevTradingDay(first)
+	}
+	from := cfg.Session.Open.On(first)
+	fmt.Printf("backfilling %d trading day(s): %s → now\n", days, calendar.Day(from))
+	vixDone := false
+	for _, und := range cfg.Market.Underlyings {
+		u, err := instruments.Load(ctx, kc, und.Name, und.IndexSymbol, cfg.Market.VIXSymbol, now)
+		if err != nil {
+			return fmt.Errorf("%s instruments: %w", und.Name, err)
+		}
+		counts, err := engine.SaveMinuteCandles(ctx, kc, st, u, und.Name, und.IndexSymbol, cfg.Market.VIXSymbol, from, now, !vixDone)
+		if err != nil {
+			return err
+		}
+		vixDone = true
+		fmt.Printf("  %-9s spot %d, futures %s %d (OI included), vix %d rows\n", und.Name, counts["SPOT"], u.Future.Symbol, counts["FUT"], counts["VIX"])
+	}
+	fmt.Println("note: futures rows cover only the current contract (Kite drops expired contracts).")
 	return nil
 }
 

@@ -105,6 +105,7 @@ docker compose pull && docker compose up -d
 docker compose run --rm algo validate            # config + DB (no Kite/Telegram)
 docker compose logs -f algo
 docker compose run --rm algo status              # halts, positions, P&L
+docker compose run --rm algo backfill 30         # save 30 days of 1-minute index/futures/VIX candles
 ```
 
 **Auto-deploy:** after the build, the `deploy` job SSHes to the server and sends `docker-compose.yml` on stdin

@@ -74,6 +74,11 @@ In the logs, check for:
   This checks config and DB only, with no Kite or Telegram.
 - **After changing `.env`:** run `docker compose up -d`. Compose recreates the engine when its environment changes.
 
+## Backtest data
+- `minute_candles` is filled after each 15:35 report; check it with `select underlying, kind, count(*), max(ts) from minute_candles group by 1,2;`.
+- **If a day was missed** (engine down or an ops alert "minute candles not saved"), run `docker compose run --rm algo backfill <days>` on the server (needs OK). It reuses the saved Kite session.
+- Futures history is only available while the contract is live, so backfill before expiry.
+
 ## Backups (proposed, not set up)
 - Daily `docker exec algo-options-pg pg_dump -U algo algo | gzip > ~/algo-options/backups/algo-$(date +%F).sql.gz`, keeping 14.
 - Ask before adding a cron or timer.

@@ -128,6 +128,7 @@ func (e *Engine) step(ctx context.Context, d *day, now time.Time) {
 	if !d.reported && !now.Before(s.DailyReport.On(now)) {
 		d.reported = true
 		e.dailyReport(ctx, d, now)
+		e.saveSessionCandles(ctx, d, now)
 	}
 }
 
